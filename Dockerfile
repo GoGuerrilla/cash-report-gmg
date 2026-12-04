@@ -5,7 +5,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 RUN pip install playwright
-RUN playwright install-deps chromium
 RUN playwright install chromium
 
 COPY . .
