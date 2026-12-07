@@ -234,61 +234,14 @@ def _notify_admin_new_submission(
     source: str,
     submission_payload: dict | None = None,
 ) -> None:
-    admin_addr = (
-        os.environ.get("ADMIN_NOTIFY_EMAIL")
-        or os.environ.get("REPORT_EMAIL_TO")
-        or ""
-    ).strip()
-    if not admin_addr:
-        return
-
-    from_addr = (os.environ.get("SENDGRID_FROM_EMAIL") or os.environ.get("REPORT_EMAIL_FROM") or "").strip()
-    sg_key = os.environ.get("SENDGRID_API_KEY", "").strip()
-    subject = f"New C.A.S.H. Report Submission — {client_name or contact_email or 'New Lead'}"
-    body = (
-        f"New C.A.S.H. Report submission received\n"
-        f"{'─' * 40}\n"
-        f"Submission ID: {submission_id}\n"
-        f"Business     : {client_name or '—'}\n"
-        f"Email        : {contact_email or '—'}\n"
-        f"Website      : {website_url or '—'}\n"
-        f"Source       : {source}\n\n"
-        f"Submitted form data\n"
-        f"{'─' * 40}\n"
-        f"{json.dumps(submission_payload or {}, indent=2, ensure_ascii=False)}\n\n"
-        f"You can also review this submission in /admin if needed."
+    log.info(
+        "Submission saved for manual review — id=%s source=%s business=%r email=%r website=%r",
+        submission_id,
+        source,
+        client_name,
+        contact_email,
+        website_url,
     )
-
-    def _send_async():
-        if sg_key and from_addr:
-            try:
-                resp = requests.post(
-                    "https://api.sendgrid.com/v3/mail/send",
-                    headers={
-                        "Authorization": f"Bearer {sg_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "personalizations": [{"to": [{"email": admin_addr}]}],
-                        "from": {"email": from_addr},
-                        "subject": subject,
-                        "content": [{"type": "text/plain", "value": body}],
-                    },
-                    timeout=10,
-                )
-                if 200 <= resp.status_code < 300:
-                    log.info("Admin submission email sent via SendGrid → %s", admin_addr)
-                    return
-                log.warning("SendGrid admin notify failed for %s: %s %s", admin_addr, resp.status_code, (resp.text or "")[:300])
-            except Exception as exc:
-                log.warning("SendGrid admin notify failed for %s: %s", admin_addr, exc)
-        _send_smtp_message(admin_addr, subject, body)
-
-    threading.Thread(
-        target=_send_async,
-        daemon=True,
-        name=f"admin-notify-{submission_id}",
-    ).start()
 
 
 def _submission_manual_defaults() -> dict:
