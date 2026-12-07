@@ -226,7 +226,14 @@ def _send_smtp_message(to_addr: str, subject: str, body: str) -> bool:
         return False
 
 
-def _notify_admin_new_submission(submission_id: int, client_name: str, contact_email: str, website_url: str, source: str) -> None:
+def _notify_admin_new_submission(
+    submission_id: int,
+    client_name: str,
+    contact_email: str,
+    website_url: str,
+    source: str,
+    submission_payload: dict | None = None,
+) -> None:
     admin_addr = (
         os.environ.get("ADMIN_NOTIFY_EMAIL")
         or os.environ.get("REPORT_EMAIL_TO")
@@ -234,6 +241,10 @@ def _notify_admin_new_submission(submission_id: int, client_name: str, contact_e
     ).strip()
     if not admin_addr:
         return
+
+    from_addr = (os.environ.get("SENDGRID_FROM_EMAIL") or os.environ.get("REPORT_EMAIL_FROM") or "").strip()
+    sg_key = os.environ.get("SENDGRID_API_KEY", "").strip()
+    subject = f"New C.A.S.H. Report Submission — {client_name or contact_email or 'New Lead'}"
     body = (
         f"New C.A.S.H. Report submission received\n"
         f"{'─' * 40}\n"
@@ -242,15 +253,36 @@ def _notify_admin_new_submission(submission_id: int, client_name: str, contact_e
         f"Email        : {contact_email or '—'}\n"
         f"Website      : {website_url or '—'}\n"
         f"Source       : {source}\n\n"
-        f"Log in to /admin to review and continue the report manually."
+        f"Submitted form data\n"
+        f"{'─' * 40}\n"
+        f"{json.dumps(submission_payload or {}, indent=2, ensure_ascii=False)}\n\n"
+        f"You can also review this submission in /admin if needed."
     )
 
     def _send_async():
-        _send_smtp_message(
-            admin_addr,
-            f"New C.A.S.H. Report Submission — {client_name or contact_email or 'New Lead'}",
-            body,
-        )
+        if sg_key and from_addr:
+            try:
+                resp = requests.post(
+                    "https://api.sendgrid.com/v3/mail/send",
+                    headers={
+                        "Authorization": f"Bearer {sg_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "personalizations": [{"to": [{"email": admin_addr}]}],
+                        "from": {"email": from_addr},
+                        "subject": subject,
+                        "content": [{"type": "text/plain", "value": body}],
+                    },
+                    timeout=10,
+                )
+                if 200 <= resp.status_code < 300:
+                    log.info("Admin submission email sent via SendGrid → %s", admin_addr)
+                    return
+                log.warning("SendGrid admin notify failed for %s: %s %s", admin_addr, resp.status_code, (resp.text or "")[:300])
+            except Exception as exc:
+                log.warning("SendGrid admin notify failed for %s: %s", admin_addr, exc)
+        _send_smtp_message(admin_addr, subject, body)
 
     threading.Thread(
         target=_send_async,
@@ -2413,7 +2445,7 @@ def webhook():
         return jsonify({"status": "rate_limited", "message": reason}), 429
 
     submission_id, _ = _save_submission_from_parsed(parsed, source="typeform_webhook", raw_payload=payload)
-    _notify_admin_new_submission(submission_id, config.client_name, contact_email, website_url, "typeform_webhook")
+    _notify_admin_new_submission(submission_id, config.client_name, contact_email, website_url, "typeform_webhook", parsed)
     log.info("Submission saved — token=%s  submission_id=%s", token, submission_id)
     return jsonify(_submission_response(submission_id)), 202
 
@@ -2549,7 +2581,7 @@ def cash_report():
         raw_payload=data,
         manual_research=manual_research,
     )
-    _notify_admin_new_submission(submission_id, config.client_name, contact_email, website_url, "wix_form")
+    _notify_admin_new_submission(submission_id, config.client_name, contact_email, website_url, "wix_form", parsed)
     return _add_cors(jsonify({
         "success": True,
         "submission_id": submission_id,
@@ -3104,7 +3136,7 @@ def admin_trigger():
     try:
         submission_id, config = _save_submission_from_parsed(parsed, source="admin_manual", raw_payload=parsed)
         update_submission(submission_id, status="Ready to Generate")
-        _notify_admin_new_submission(submission_id, config.client_name, config.contact_email, config.website_url or config.linktree_url, "admin_manual")
+        _notify_admin_new_submission(submission_id, config.client_name, config.contact_email, config.website_url or config.linktree_url, "admin_manual", parsed)
     except Exception as exc:
         log.error("Admin trigger failed: %s", exc)
         msg = f"Could not create manual submission: {str(exc)[:100]}"
