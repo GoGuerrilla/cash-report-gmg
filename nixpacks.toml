@@ -1,5 +1,7 @@
 [phases.setup]
 nixPkgs = ["python39", "glib", "nss", "nspr", "atk", "cups", "dbus", "expat", "libdrm", "libxkbcommon", "mesa"]
+nixLibs = ["gcc-unwrapped"]
+aptPkgs = ["libatomic1"]
 
 [phases.install]
 cmds = [

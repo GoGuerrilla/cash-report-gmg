@@ -56,7 +56,7 @@ export async function post_cashReportSubmit(request) {
 
     return ok({
       headers,
-      body: JSON.stringify({ success: true, message: 'Report request received' })
+      body: JSON.stringify({ success: true, message: 'Report request received and queued for manual review' })
     });
 
   } catch (error) {
@@ -86,7 +86,7 @@ HOW IT WORKS:
 4. SUCCESS RESPONSE:
    {
      "success": true,
-     "message": "Report request received"
+     "message": "Report request received and queued for manual review"
    }
 
 5. ERROR RESPONSE (forwarding failed OR any exception):
@@ -110,6 +110,6 @@ Once published, test with curl:
     -d '{"test": "hello"}'
 
 Expected response:
-  {"success":true,"message":"Report request received"}
+  {"success":true,"message":"Report request received and queued for manual review"}
 
 ================================================================================

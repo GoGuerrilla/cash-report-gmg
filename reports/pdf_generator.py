@@ -2103,9 +2103,9 @@ class PDFReportGenerator:
         pages_n   = int(web.get("pages_crawled", 0) or 0)
         blog_n    = len(web.get("apify_blog_posts", []) or [])
         platform  = (web.get("platform") or "Unknown").title()
-        crawler   = "Apify rendered (Playwright + full JS)" if (
-            web.get("data_source") == "apify_content_crawler"
-            or web.get("apify_blog_posts") is not None
+        crawler   = "Local crawl / Playwright fallback" if (
+            web.get("data_source") in {"apify_content_crawler", "static_or_playwright"}
+            or web.get("apify_blog_posts")
         ) else "Static HTML fetch"
 
         schema_types_set: set = set()
