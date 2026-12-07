@@ -56,28 +56,6 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
-# Apify Maps actor — Tier 3 verified data source. Per Dave 2026-05-09:
-# the regex-scraped review counts from Tier 2 (Maps HTML) were always
-# rendered as "Unverified" in the PDF because we couldn't be sure a
-# parenthesized number near the business name was actually a review
-# count vs ZIP / pixel / etc. The Compass account maintains a Maps
-# scraper that returns the actual GMB record (rating, reviewsCount,
-# address, hours, place URL), costing roughly $0.005-0.01 per call.
-# Default-on when APIFY_API_KEY is set; kill switch via USE_APIFY_MAPS=0.
-#
-# Slug fallback chain — Apify periodically renames or republishes the
-# Compass Maps actors (saw HTTP 404 on `compass~google-maps-scraper` in
-# Dave's 2026-05-09 19:00 UTC smoke test). Try the older / more stable
-# slug first, fall through to the newer slug if Apify returns 404 or
-# similar "actor not found" conditions. First success wins.
-_APIFY_MAPS_ACTORS = (
-    "compass~crawler-google-places",      # original, widely used since 2020
-    "compass~google-maps-scraper",        # newer rebrand, may not exist
-    "compass~Google-Maps-Scraper",        # case-variant fallback
-)
-_APIFY_MAPS_TIMEOUT  = 120   # s — Maps actor cold-starts in 30-60s
-_APIFY_MAPS_RETRY_WAIT = 8
-
 _HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -191,7 +169,7 @@ class GBPAuditor:
             "review_count_method":   "none", # "regex_scrape" when extracted
             # Derived
             "nap_consistent":       False,
-            # Apify-confirmed Google Maps place ID (ChIJ... format); stored for PIN reuse
+            # Confirmed Google Maps place ID (ChIJ... format); stored for reuse
             "place_id":             "",
         }
 
@@ -210,12 +188,7 @@ class GBPAuditor:
         # ── Tier 2: Google Maps HTML (best-effort) ─────────────
         self._try_maps_search(signals)
 
-        # ── Tier 3: Apify Maps actor (verified GMB data) ───────
-        # Promotes regex-scraped values to verified ones when the Apify
-        # actor returns a confirmed match. Fires only when APIFY_API_KEY
-        # is set, USE_APIFY_MAPS != "0" (kill switch), and we have both
-        # a name and a website to disambiguate (Apify Maps queries by
-        # search string and a bare brand name returns random listings).
+        # ── Tier 3: external Maps enrichment (disabled in manual mode) ──
         self._try_apify_maps(signals)
 
         # ── NAP consistency ────────────────────────────────────
@@ -433,299 +406,12 @@ class GBPAuditor:
         except Exception:
             pass
 
-    # ── Tier 3: Apify Maps actor (verified GMB data) ───────────
+    # ── Tier 3: external Maps enrichment (disabled) ────────────
 
     def _try_apify_maps(self, signals: dict) -> None:
-        """
-        Apify compass/google-maps-scraper actor — Tier 3 verified data.
-
-        Promotes the regex-scraped Tier-2 fields to verified values when
-        the actor returns a confirmed match. Returns rating, reviewsCount,
-        address, phone, hours, and the canonical Maps place URL — all
-        sourced directly from Google's GMB record, not regex-scraped from
-        a search results page.
-
-        Cost: ~$0.005-0.01 per call via Apify. Fires only when:
-          - APIFY_API_KEY is set
-          - USE_APIFY_MAPS != "0" (kill switch)
-          - Both name and website are available (need both to disambiguate
-            short brand abbreviations like "GMG")
-
-        Failure-silent — never penalises the score, never raises.
-        """
-        if os.environ.get("USE_APIFY_MAPS", "1").strip() == "0":
-            return
-        api_key = os.environ.get("APIFY_API_KEY", "").strip()
-        if not api_key or not self.name or not self.website:
-            return
-
-        domain = _domain(self.website)
-        if not domain:
-            return
-
-        if self.pinned_place_id:
-            # Pinned mode: go directly to the confirmed listing — fully
-            # deterministic, no text search, no ranking variance between runs.
-            # placeIds input is supported by compass~crawler-google-places.
-            payload = {
-                "placeIds":          [self.pinned_place_id],
-                "language":          "en",
-                "scrapeReviews":     False,
-                "scrapeContacts":    False,
-                "scrapeImageAuthors": False,
-                "exportPlaceUrls":   False,
-            }
-            log.info("apify_maps: using pinned placeId=%r for %r", self.pinned_place_id, self.name)
-        else:
-            # Text-search mode: "<name> <domain>" disambiguation.
-            # Ask for top 5 because Google Maps ranking varies by
-            # Apify-worker geography — right listing is often in positions 2-5.
-            query = f"{self.name} {domain}"
-            payload = {
-                "searchStringsArray":          [query],
-                "maxCrawledPlacesPerSearch":   5,
-                "language":                    "en",
-                "scrapeReviews":               False,
-                "scrapeContacts":              False,
-                "scrapeImageAuthors":          False,
-                "exportPlaceUrls":             False,
-            }
-
-        # Iterate the slug-fallback chain — Apify periodically renames or
-        # republishes the Compass Maps actors. On HTTP 404 (actor not found
-        # at this slug), advance to the next candidate; on a transient error
-        # (5xx, timeout, JSON parse), retry once with the same slug. First
-        # success wins. Per Dave 2026-05-09 19:00 UTC: GMG smoke saw HTTP
-        # 404 on the prior single-slug call — this fallback prevents a
-        # rebrand from killing the Tier 3 path.
-        items: Optional[List[Dict]] = None
-        last_exc: Optional[Exception] = None
-        import time as _time
-
-        for actor_slug in _APIFY_MAPS_ACTORS:
-            url = (
-                f"https://api.apify.com/v2/acts/{actor_slug}"
-                f"/run-sync-get-dataset-items?token={api_key}"
-            )
-            slug_404 = False
-            for attempt in (1, 2):
-                try:
-                    req = urllib.request.Request(
-                        url,
-                        data=json.dumps(payload).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=_APIFY_MAPS_TIMEOUT) as resp:
-                        items = json.loads(resp.read().decode("utf-8"))
-                    log.info(
-                        "apify_maps: actor=%r attempt %d → %d items for %r",
-                        actor_slug, attempt, len(items or []), query,
-                    )
-                    break
-                except urllib.error.HTTPError as exc:
-                    last_exc = exc
-                    if exc.code == 404:
-                        # Wrong slug — don't retry, move to next slug.
-                        log.info(
-                            "apify_maps: actor=%r returned 404 — trying next slug",
-                            actor_slug,
-                        )
-                        slug_404 = True
-                        break
-                    log.warning(
-                        "apify_maps: actor=%r attempt %d HTTP %d for %r: %s",
-                        actor_slug, attempt, exc.code, query, exc,
-                    )
-                    if attempt == 1:
-                        _time.sleep(_APIFY_MAPS_RETRY_WAIT)
-                except Exception as exc:
-                    last_exc = exc
-                    log.warning(
-                        "apify_maps: actor=%r attempt %d failed for %r: %s",
-                        actor_slug, attempt, query, exc,
-                    )
-                    if attempt == 1:
-                        _time.sleep(_APIFY_MAPS_RETRY_WAIT)
-            # Outer slug-loop control: stop trying further slugs as soon as
-            # we got a successful response (items != None) OR a non-404
-            # error (auth issue, quota, etc. won't be fixed by another slug).
-            if items is not None or not slug_404:
-                break
-
-        if not items:
-            return
-
-        if not isinstance(items, list) or not items:
-            return
-
-        # Iterate the top-N Apify results and pick the first one that
-        # matches by website domain (strongest signal) or by name
-        # (legal-entity-stripped). Horizon Advisers 2026-05-18:
-        # increased from top-1 to top-5 because Google Maps ranking
-        # varies between runs — the right listing is often in
-        # positions 2-5 even when position 1 is a different business.
-        nm         = self.name.lower().strip()
-        own_domain = _domain(self.website).lower() if self.website else ""
-        _LEGAL = re.compile(
-            r"[,.]?\s*\b(llc|l\.l\.c\.|inc|inc\.|corp|corp\.|ltd|"
-            r"ltd\.|co|co\.|company|llp|pllc|plc|pc|p\.c\.)\b\.?",
-            re.I,
-        )
-        nm_stripped = _LEGAL.sub("", nm).strip()
-
-        place: Optional[Dict] = None
-        title         = ""
-        place_website = ""
-        place_domain  = ""
-        accept_reason = ""
-        rejected: List[str] = []
-
-        # Phone from website scrape (already populated by Tier 1 before we get here)
-        own_phone = _normalise_phone(signals.get("site_phone") or signals.get("schema_phone") or "")
-
-        # Two-pass matching: domain match takes priority over name match.
-        # Pass 1 scans ALL candidates for a domain match before accepting
-        # any name-only result — prevents a wrong same-name business in
-        # position 1 from blocking the correct listing in position 2-5.
-        # Pass 2 falls back to name+phone match only if no domain match found.
-        # phone_mismatch_candidate tracks a name match that was rejected by
-        # phone cross-check — used as a last-resort fallback so we never
-        # return a false negative when a plausible listing exists.
-        name_match_candidate:          Optional[Dict] = None
-        phone_mismatch_candidate:      Optional[Dict] = None
-
-        for candidate in items:
-            if not isinstance(candidate, dict):
-                continue
-            c_title   = (candidate.get("title")   or "").lower().strip()
-            c_website = (candidate.get("website") or "").lower().strip()
-            c_domain  = _domain(c_website).lower() if c_website else ""
-            if own_domain and c_domain and own_domain == c_domain:
-                place         = candidate
-                title         = c_title
-                place_website = c_website
-                place_domain  = c_domain
-                accept_reason = "website_match"
-                break
-            # Stash the first viable name match as fallback (phone-checked below)
-            if name_match_candidate is None:
-                c_title_stripped = _LEGAL.sub("", c_title).strip()
-                if c_title and nm and (
-                    nm_stripped in c_title_stripped or c_title_stripped in nm_stripped
-                ):
-                    c_phone = _normalise_phone(str(candidate.get("phone") or ""))
-                    if own_phone and c_phone and own_phone != c_phone:
-                        log.info(
-                            "apify_maps: name match stash rejected — phone mismatch "
-                            "(site=%r apify=%r) title=%r",
-                            own_phone, c_phone, c_title,
-                        )
-                        rejected.append(f"{c_title!r}/{c_domain or '—'} [phone_mismatch]")
-                        if phone_mismatch_candidate is None:
-                            phone_mismatch_candidate = candidate
-                    else:
-                        name_match_candidate = candidate
-
-        # Accept the stashed name match only if Pass 1 found no domain match.
-        # If phone cross-check rejected all name matches, fall back to the
-        # phone-mismatched candidate rather than returning nothing — a false
-        # negative (listing "not found") is worse than a low-confidence match
-        # with a NAP warning. Mark it so _evaluate can surface the mismatch.
-        if place is None and name_match_candidate is not None:
-            c_title   = (name_match_candidate.get("title")   or "").lower().strip()
-            c_website = (name_match_candidate.get("website") or "").lower().strip()
-            c_domain  = _domain(c_website).lower() if c_website else ""
-            place         = name_match_candidate
-            title         = c_title
-            place_website = c_website
-            place_domain  = c_domain
-            accept_reason = "name_match"
-        elif place is None and phone_mismatch_candidate is not None:
-            c_title   = (phone_mismatch_candidate.get("title")   or "").lower().strip()
-            c_website = (phone_mismatch_candidate.get("website") or "").lower().strip()
-            c_domain  = _domain(c_website).lower() if c_website else ""
-            place         = phone_mismatch_candidate
-            title         = c_title
-            place_website = c_website
-            place_domain  = c_domain
-            accept_reason = "name_match_phone_mismatch"
-            log.info(
-                "apify_maps: accepting phone-mismatch fallback to avoid false negative — "
-                "title=%r own_phone=%r apify_phone=%r",
-                c_title, own_phone,
-                _normalise_phone(str(phone_mismatch_candidate.get("phone") or "")),
-            )
-
-        if place is None:
-            log.info(
-                "apify_maps: no match across %d candidates — "
-                "rejected=%s name=%r website=%r",
-                len(items), rejected, nm, own_domain or "—",
-            )
-            return
-
-        if accept_reason == "website_match":
-            log.info(
-                "apify_maps: website match (candidate %d/%d) — "
-                "title=%r site=%r (skipped %d wrong-business results)",
-                items.index(place) + 1, len(items),
-                title, place_domain, len(rejected),
-            )
-        else:
-            log.info(
-                "apify_maps: name match (legal-entity-stripped, "
-                "candidate %d/%d) — title=%r name=%r "
-                "(skipped %d wrong-business results)",
-                items.index(place) + 1, len(items),
-                title, nm, len(rejected),
-            )
-
-        # Capture the Google Maps place ID for future pinned runs.
-        if place.get("placeId"):
-            signals["place_id"] = str(place["placeId"]).strip()
-            log.info("apify_maps: captured placeId=%r for future PIN", signals["place_id"])
-
-        # Promote regex-scraped fields to verified values.
-        if place.get("totalScore") is not None:
-            try:
-                signals["maps_rating"] = float(place["totalScore"])
-            except (TypeError, ValueError):
-                pass
-
-        if place.get("reviewsCount") is not None:
-            try:
-                signals["maps_review_count"]      = int(place["reviewsCount"])
-                signals["review_count_verified"]  = True
-                signals["review_count_method"]    = "apify_google_maps_scraper"
-            except (TypeError, ValueError):
-                pass
-
-        if place.get("phone"):
-            signals["maps_phone"] = str(place["phone"]).strip()
-
-        if place.get("address"):
-            # Use Apify's canonical address as a backstop when the
-            # website didn't surface one. Don't overwrite an existing
-            # site_address — that's a different (website-derived) field.
-            if not signals.get("site_address") and not signals.get("schema_address"):
-                signals["site_address"] = str(place["address"]).strip()
-
-        if place.get("url"):
-            # If the website never linked to Maps but Apify confirmed the
-            # listing exists, store the canonical Maps URL so the report
-            # can render it as the "Place URL" field — without flipping
-            # maps_link_on_site (which is specifically about whether the
-            # WEBSITE links out, used in Tier-1 scoring).
-            if not signals.get("maps_link_url"):
-                signals["maps_link_url"] = str(place["url"])
-            signals["maps_html_confirmed"] = True
-
-        signals["data_source_apify_maps"]    = True
-        # "website_match", "name_match", or "name_match_phone_mismatch"
-        signals["apify_match_type"]          = accept_reason
-
-    # ── Score builder ──────────────────────────────────────────
+        """Third-party Maps enrichment removed for the manual dashboard workflow."""
+        log.info("GBP third-party Maps lookup disabled — manual workflow active")
+        return
 
     def _build_result(self, s: dict) -> Dict[str, Any]:
         score = 0
@@ -790,10 +476,10 @@ class GBPAuditor:
 
         issues, strengths = self._evaluate(s, listing_score, effective_phone, effective_address)
 
-        # Per Dave 2026-05-09: when Apify Maps actor returned a verified
+        # When an external Maps source returned a verified
         # match, surface that in data_source so the PDF / DOCX renderers
         # can drop the "we don't use Places API" caveat and show the
-        # values as Apify-verified. PDF generator's `is_verified_gbp`
+        # values as externally verified. PDF generator's `is_verified_gbp`
         # check accepts both "google_places_api" and the new
         # "apify_google_maps" tag — see pdf_generator.py:1572.
         ds_tag = ("apify_google_maps" if s.get("data_source_apify_maps")
@@ -1003,7 +689,7 @@ def upgrade_with_pages(
     secondary path (/contact, /contact-us, /about). Sites with custom
     slugs (Swift Profit Systems' /about-elliot, 2026-05-06) leave review
     CTAs and Maps links on pages the auditor never visited, producing
-    false "no review CTA" findings. This pass piggy-backs on the Apify
+    false "no review CTA" findings. This pass piggy-backs on the full
     content crawl so we read what's already on disk — no new requests.
 
     Returns an updated copy of gbp_result with rescored signals. Issues
@@ -1079,7 +765,7 @@ def upgrade_with_pages(
                 if not s["review_link_on_site"] and _REVIEW_LINK_RE.search(href):
                     s["review_link_on_site"] = True
 
-        # 4. Iframe Maps embeds — Apify shape uses "iframe_srcs" (list of
+        # 4. Iframe Maps embeds — normalized page shape uses "iframe_srcs" (list of
         # URL strings); static-first shape uses "iframe_sources" (also a
         # list of strings, but capped at 3 and truncated to 80 chars).
         # Check both keys.

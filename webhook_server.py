@@ -61,16 +61,20 @@ Rate limiting
 import concurrent.futures
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
 import re
+import smtplib
 import socket
+import ssl
 import sys
 import threading
 import time
 import traceback
 from datetime import datetime
+from email.mime.text import MIMEText
 from urllib.parse import urlparse
 
 import requests  # admin notification SendGrid call (line ~1337)
@@ -132,7 +136,7 @@ logging.basicConfig(
 log = logging.getLogger("webhook")
 
 # ── Flask ─────────────────────────────────────────────────────────
-from flask import Flask, request, jsonify, session, redirect
+from flask import Flask, request, jsonify, session, redirect, send_file
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "cash-admin-change-me-in-prod")
@@ -159,10 +163,141 @@ from auditors.hold_utils import send_hold_warning_email
 from analyzers.ai_analyzer import AIAnalyzer
 from reports.pdf_generator import PDFReportGenerator
 from reports.docx_generator import DocxReportGenerator
-from reports.email_sender import send_report
-from intake.client_db import save_audit_result, get_opted_in_emails, list_clients, get_gbp_place_id
+from intake.client_db import (
+    create_submission,
+    get_opted_in_emails,
+    get_submission_by_id,
+    get_gbp_place_id,
+    list_clients,
+    list_submissions,
+    save_audit_result,
+    update_submission,
+)
 from intake.rate_limiter import RateLimiter, get_public_ip
 from run_goguerrilla import _build_base_channel_data, _merge_website_data
+
+
+SUBMISSION_STATUSES = [
+    "New Submission",
+    "Research Required",
+    "Ready to Generate",
+    "Generating",
+    "Pending Review",
+    "Completed",
+    "Delivered",
+]
+
+
+def _now_iso() -> str:
+    return datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _send_smtp_message(to_addr: str, subject: str, body: str) -> bool:
+    """Best-effort internal SMTP helper used for admin notifications and lightweight customer notices."""
+    from_addr = (os.environ.get("REPORT_EMAIL_FROM") or os.environ.get("SENDGRID_FROM_EMAIL") or "").strip()
+    password = os.environ.get("REPORT_EMAIL_PASSWORD", "").strip()
+    smtp_host = os.environ.get("REPORT_EMAIL_SMTP", "smtp.gmail.com").strip()
+    smtp_port = int(os.environ.get("REPORT_EMAIL_PORT", 587))
+    if not (to_addr and from_addr and password):
+        log.info("SMTP helper skipped — missing to/from/password")
+        return False
+
+    msg = MIMEText(body, "plain")
+    msg["Subject"] = subject
+    msg["From"] = from_addr
+    msg["To"] = to_addr
+    ctx = ssl.create_default_context()
+    try:
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, context=ctx) as server:
+                server.login(from_addr, password)
+                server.sendmail(from_addr, [to_addr], msg.as_string())
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port) as server:
+                server.ehlo()
+                server.starttls(context=ctx)
+                server.ehlo()
+                server.login(from_addr, password)
+                server.sendmail(from_addr, [to_addr], msg.as_string())
+        return True
+    except Exception as exc:
+        log.warning("SMTP helper failed for %s: %s", to_addr, exc)
+        return False
+
+
+def _notify_admin_new_submission(submission_id: int, client_name: str, contact_email: str, website_url: str, source: str) -> None:
+    admin_addr = (
+        os.environ.get("ADMIN_NOTIFY_EMAIL")
+        or os.environ.get("REPORT_EMAIL_TO")
+        or ""
+    ).strip()
+    if not admin_addr:
+        return
+    body = (
+        f"New C.A.S.H. Report submission received\n"
+        f"{'─' * 40}\n"
+        f"Submission ID: {submission_id}\n"
+        f"Business     : {client_name or '—'}\n"
+        f"Email        : {contact_email or '—'}\n"
+        f"Website      : {website_url or '—'}\n"
+        f"Source       : {source}\n\n"
+        f"Log in to /admin to review and continue the report manually."
+    )
+    _send_smtp_message(
+        admin_addr,
+        f"New C.A.S.H. Report Submission — {client_name or contact_email or 'New Lead'}",
+        body,
+    )
+
+
+def _submission_manual_defaults() -> dict:
+    return {
+        "social": {
+            "linkedin_url": "",
+            "instagram_handle": "",
+            "facebook_page_url": "",
+            "youtube_channel_url": "",
+            "tiktok_handle": "",
+            "twitter_handle": "",
+            "discord_url": "",
+            "linkedin_followers": "",
+            "linkedin_posts_per_week": "",
+            "linkedin_days_since_last_post": "",
+            "instagram_followers": "",
+            "instagram_posts_per_week": "",
+            "instagram_days_since_last_post": "",
+            "facebook_followers": "",
+            "facebook_posts_per_week": "",
+            "facebook_days_since_last_post": "",
+            "youtube_followers": "",
+            "youtube_posts_per_week": "",
+            "youtube_days_since_last_post": "",
+            "tiktok_followers": "",
+            "tiktok_posts_per_week": "",
+            "tiktok_days_since_last_post": "",
+            "twitter_followers": "",
+            "twitter_posts_per_week": "",
+            "twitter_days_since_last_post": "",
+        },
+        "competitor_notes": "",
+        "general_notes": "",
+    }
+
+
+def _manual_research_from_flat_fields(source: dict | None) -> dict:
+    """Build the stored manual-research payload from flat form/JSON fields."""
+    manual = _submission_manual_defaults()
+    if not source:
+        return manual
+
+    social = manual["social"]
+    for key in list(social.keys()):
+        value = source.get(key, "")
+        social[key] = "" if value is None else str(value).strip()
+
+    manual["competitor_notes"] = str(source.get("competitor_notes", "")).strip()
+    manual["general_notes"] = str(source.get("general_notes", "")).strip()
+    return manual
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -971,13 +1106,76 @@ def _data_confidence_check(
 
 
 
+def _to_number(value, cast=float):
+    if value in (None, ""):
+        return None
+    try:
+        return cast(float(str(value).strip())) if cast is int else cast(str(value).strip())
+    except Exception:
+        try:
+            return cast(float(value)) if cast is int else cast(value)
+        except Exception:
+            return None
+
+
+def _apply_manual_submission_data(config: ClientConfig, manual_research: dict) -> dict:
+    """Inject manual social metrics into the channel-data skeleton used by downstream auditors."""
+    channel_data = _build_base_channel_data(config.website_url or config.linktree_url or "")
+    defaults = _submission_manual_defaults()
+    social = (manual_research or {}).get("social") or defaults["social"]
+
+    field_map = {
+        "linkedin_url": ("linkedin", "linkedin_url", "followers"),
+        "instagram_handle": ("instagram", "instagram_handle", "followers"),
+        "facebook_page_url": ("facebook", "facebook_page_url", "followers"),
+        "youtube_channel_url": ("youtube", "youtube_channel_url", "subscriber_count"),
+        "tiktok_handle": ("tiktok", "tiktok_handle", "followers"),
+        "twitter_handle": ("twitter", "twitter_handle", "followers"),
+        "discord_url": ("discord", "discord_url", "members"),
+    }
+    for config_key, raw_value in social.items():
+        if config_key in field_map and raw_value:
+            setattr(config, config_key, str(raw_value).strip())
+
+    metrics_map = {
+        "linkedin": (config.linkedin_url, "linkedin_followers", "linkedin_posts_per_week", "linkedin_days_since_last_post"),
+        "instagram": (config.instagram_handle, "instagram_followers", "instagram_posts_per_week", "instagram_days_since_last_post"),
+        "facebook": (config.facebook_page_url, "facebook_followers", "facebook_posts_per_week", "facebook_days_since_last_post"),
+        "youtube": (config.youtube_channel_url, "youtube_followers", "youtube_posts_per_week", "youtube_days_since_last_post"),
+        "tiktok": (config.tiktok_handle, "tiktok_followers", "tiktok_posts_per_week", "tiktok_days_since_last_post"),
+        "twitter": (config.twitter_handle, "twitter_followers", "twitter_posts_per_week", "twitter_days_since_last_post"),
+    }
+    for slot, (identity, followers_key, ppw_key, days_key) in metrics_map.items():
+        if not identity:
+            continue
+        channel_data[slot]["data_source"] = "manual_research"
+        channel_data[slot]["is_active"] = True
+        if slot == "youtube":
+            subs = _to_number(social.get(followers_key), int)
+            if subs is not None:
+                channel_data[slot]["subscriber_count"] = subs
+        else:
+            followers = _to_number(social.get(followers_key), int)
+            if followers is not None:
+                channel_data[slot]["followers"] = followers
+        ppw = _to_number(social.get(ppw_key), float)
+        if ppw is not None:
+            channel_data[slot]["posts_per_week"] = ppw
+        days = _to_number(social.get(days_key), int)
+        if days is not None:
+            channel_data[slot]["days_since_last_post"] = days
+
+    return channel_data
+
+
 # ══════════════════════════════════════════════════════════════════
 #  CORE AUDIT RUNNER  (generalized — works for any client)
 # ══════════════════════════════════════════════════════════════════
 
 def _run_client_audit(config: ClientConfig, rl: RateLimiter,
                       contact_email: str, website_url: str,
-                      ip_address: str | None):
+                      ip_address: str | None,
+                      submission_id: int | None = None):
     """
     Full CASH audit for a client config built from Typeform intake.
     Runs in a background thread — never called synchronously from Flask.
@@ -994,8 +1192,13 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
     audit_started_at = datetime.utcnow().isoformat(timespec="seconds") + "Z"
     log.info("=== AUDIT START: %s  [%s] ===", name, audit_started_at)
 
+    manual_mode = getattr(config, "audit_source", "") == "manual_submission"
+
     # ── Channel data skeleton ─────────────────────────────────────
-    channel_data = _build_base_channel_data(config.website_url or config.linktree_url or "")
+    if manual_mode:
+        channel_data = config.preloaded_channel_data or _build_base_channel_data(config.website_url or config.linktree_url or "")
+    else:
+        channel_data = _build_base_channel_data(config.website_url or config.linktree_url or "")
     config.preloaded_channel_data = channel_data
 
     audit_data: dict = {
@@ -1011,7 +1214,7 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
 
     # ── 1a. Linktree / website social scrape ─────────────────────
     linktree_data = {}
-    if config.linktree_url:
+    if config.linktree_url and not manual_mode:
         log.info("Scraping Linktree: %s", config.linktree_url)
         _t = time.time()
         linktree_data = LinktreeScraper(config.linktree_url).scrape()
@@ -1041,7 +1244,7 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
             if not config.website_url:
                 config.website_url = plat_data.get(
                     "_website_from_linktree", "") or config.website_url
-    elif config.website_url:
+    elif config.website_url and not manual_mode:
         log.info("Scraping website socials: %s", config.website_url)
         _t = time.time()
         from intake.questionnaire import _scrape_website_socials, _classified_to_platforms
@@ -1133,38 +1336,34 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
     audit_data["linktree"] = linktree_data
 
     # ── 1a-bis. Google profile fallback ──────────────────────────
-    # Per Dave 2026-05-06: when the website footer/header doesn't link to
-    # a LinkedIn / Facebook / Instagram profile, the report has been
-    # emitting "no LinkedIn presence" findings on businesses that DO have
-    # those profiles (Swift Profit Systems' LinkedIn at /in/elliot-swift,
-    # for example). Do a single best-effort Google search for each
-    # missing primary channel; on success, populate the config so the
-    # rest of the pipeline (Apify social fallback, GBP rescan, GEO
-    # Brand Authority) treats it as a known channel. Fails silently —
-    # never penalises any score.
-    try:
-        from auditors import google_lookup
-        _t = time.time()
-        _populated = google_lookup.discover_missing_socials(
-            config.client_name or name or "",
-            config,
-            platforms=["linkedin", "facebook", "instagram"],
-        )
-        log.info("TIMING  google_profile_lookup  %.2fs  populated=%s",
-                 time.time() - _t, list(_populated.keys()))
-        # If Google surfaced new socials, fold them into linktree_data so
-        # downstream "Where Your Brand Lives" / Audience strengths reflect
-        # the Google-discovered presence.
-        for plat, url in _populated.items():
-            classified = linktree_data.setdefault("classified_links", {})
-            classified.setdefault(plat, []).append(url)
-            if plat not in linktree_data.get("platforms_found", []):
-                linktree_data.setdefault("platforms_found", []).append(plat)
-    except Exception as exc:
-        log.warning("google_profile_lookup failed silently: %s", exc)
+    # If the site/footer misses a major social profile, do one best-effort
+    # Google lookup so the rest of the audit treats it as a known channel.
+    # This only helps discovery; social metrics still come from first-party
+    # sources or manual dashboard entry. Fails silently and never penalises.
+    if not manual_mode:
+        try:
+            from auditors import google_lookup
+            _t = time.time()
+            _populated = google_lookup.discover_missing_socials(
+                config.client_name or name or "",
+                config,
+                platforms=["linkedin", "facebook", "instagram"],
+            )
+            log.info("TIMING  google_profile_lookup  %.2fs  populated=%s",
+                     time.time() - _t, list(_populated.keys()))
+            # If Google surfaced new socials, fold them into linktree_data so
+            # downstream "Where Your Brand Lives" / Audience strengths reflect
+            # the Google-discovered presence.
+            for plat, url in _populated.items():
+                classified = linktree_data.setdefault("classified_links", {})
+                classified.setdefault(plat, []).append(url)
+                if plat not in linktree_data.get("platforms_found", []):
+                    linktree_data.setdefault("platforms_found", []).append(plat)
+        except Exception as exc:
+            log.warning("google_profile_lookup failed silently: %s", exc)
 
     # ── 1b. LinkedIn scrape ───────────────────────────────────────
-    if config.linkedin_url:
+    if config.linkedin_url and not manual_mode:
         log.info("Scraping LinkedIn: %s", config.linkedin_url)
         _t = time.time()
         li_data = _li_scraper.scrape(config.linkedin_url)
@@ -1193,25 +1392,9 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
         else:
             log.info("LinkedIn scrape returned source=%s", src)
 
-        # LinkedIn followers enricher — runs as backup when the existing
-        # scraper didn't return a follower count (fallback paths often miss it).
-        if channel_data["linkedin"].get("followers") is None:
-            try:
-                from auditors import apify_social as _apify_social_li
-                log.info("Apify LinkedIn followers fetch: url=%r", config.linkedin_url)
-                _t = time.time()
-                li_followers = _apify_social_li.fetch_linkedin_followers(config.linkedin_url)
-                log.info("TIMING  apify_linkedin_followers %.2fs", time.time() - _t)
-                if li_followers.get("followers") is not None:
-                    channel_data["linkedin"]["followers"] = li_followers["followers"]
-                    log.info("LinkedIn followers (Apify): %s",
-                             li_followers["followers"])
-            except Exception as exc:
-                log.warning("Apify LinkedIn followers fetch failed for %r: %s",
-                            config.linkedin_url, exc)
 
     # ── 1c. YouTube ───────────────────────────────────────────────
-    if config.youtube_channel_url:
+    if config.youtube_channel_url and not manual_mode:
         yt_key = os.environ.get("YOUTUBE_API_KEY", "")
         if yt_key:
             log.info("Fetching YouTube data...")
@@ -1237,38 +1420,12 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
         else:
             log.warning("YouTube: YOUTUBE_API_KEY not set — channel scored at 50 neutral")
 
-        # YouTube Apify fallback — runs if YouTube Data API path didn't populate
-        # subscriber count (no key set, API failed, or quota exceeded).
-        if channel_data["youtube"].get("subscriber_count") is None:
-            try:
-                from auditors import apify_social as _apify_social_yt
-                log.info("Apify YouTube fallback fetch: url=%r", config.youtube_channel_url)
-                _t = time.time()
-                yt_apify = _apify_social_yt.fetch_youtube(config.youtube_channel_url)
-                log.info("TIMING  apify_youtube           %.2fs", time.time() - _t)
-                if yt_apify.get("followers") is not None:
-                    channel_data["youtube"]["subscriber_count"] = yt_apify["followers"]
-                if yt_apify.get("post_count") is not None:
-                    channel_data["youtube"]["total_video_count"] = yt_apify["post_count"]
-                if yt_apify.get("posts_per_week") is not None:
-                    channel_data["youtube"]["posts_per_week"] = yt_apify["posts_per_week"]
-                if yt_apify.get("days_since_last_post") is not None:
-                    channel_data["youtube"]["days_since_last_post"] = yt_apify["days_since_last_post"]
-                channel_data["youtube"]["data_source"] = yt_apify.get("data_source")
-                channel_data["youtube"]["is_active"] = True
-                log.info("YouTube (Apify): subs=%s ppw=%s days_since=%s",
-                         yt_apify.get("followers"),
-                         yt_apify.get("posts_per_week"),
-                         yt_apify.get("days_since_last_post"))
-            except Exception as exc:
-                log.warning("Apify YouTube fetch failed for %r: %s",
-                            config.youtube_channel_url, exc)
 
     # ── 1d. Meta Graph API ────────────────────────────────────────
     meta_app_id = os.environ.get("META_APP_ID", "")
     meta_secret = os.environ.get("META_APP_SECRET", "")
     meta_pg_tok = os.environ.get("META_PAGE_ACCESS_TOKEN", "").strip()
-    if meta_app_id and meta_secret:
+    if meta_app_id and meta_secret and not manual_mode:
         log.info("Fetching Meta API data...")
         _t = time.time()
         fb_page = ""
@@ -1311,187 +1468,12 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
                         ig.get("data_source"), ig.get("error"), config.instagram_handle)
         audit_data["meta"] = meta_result
 
-    # ── 1e. Apify social fallback ─────────────────────────────────
-    # Meta Graph API requires Page-level access tokens we rarely have for
-    # client pages. Apify scrapers provide a public-data path so the report
-    # stops showing "Pending API" for clients with active social presences.
-    # Per Dave 2026-05-03: run on every audit when a handle is available;
-    # skip the actor entirely when no handle (no wasted Apify spend).
-    log.info(
-        "Apify social fallback gate: ig=%r tt=%r tw=%r fb=%r "
-        "(meta_active: ig=%s fb=%s)",
-        config.instagram_handle, config.tiktok_handle,
-        config.twitter_handle, config.facebook_page_url,
-        channel_data["instagram"].get("is_active"),
-        channel_data["facebook"].get("is_active"),
-    )
-    from auditors import apify_social
-
-    def _merge_social(slot: str, label: str, data: dict, copy_keys: tuple):
-        for key in copy_keys:
-            if data.get(key) is not None:
-                channel_data[slot][key] = data[key]
-        channel_data[slot]["is_active"] = True
-        log.info(
-            "%s (Apify): followers=%s ppw=%s days_since=%s recent=%d",
-            label,
-            data.get("followers"),
-            data.get("posts_per_week"),
-            data.get("days_since_last_post"),
-            len(data.get("recent_posts", [])),
-        )
-
-    _SOCIAL_KEYS = ("followers", "post_count", "posts_per_week",
-                    "days_since_last_post", "bio", "recent_posts",
-                    "data_source")
-
-    # Instagram — fallback when Meta API didn't populate
-    if config.instagram_handle and channel_data["instagram"].get("is_active") is not True:
-        try:
-            log.info("Apify IG fallback: handle=%r", config.instagram_handle)
-            _t = time.time()
-            ig_data = apify_social.fetch_instagram(config.instagram_handle)
-            log.info("TIMING  apify_instagram         %.2fs", time.time() - _t)
-            _merge_social("instagram", "Instagram", ig_data, _SOCIAL_KEYS)
-        except Exception as exc:
-            log.warning("Apify IG fetch failed for %r: %s",
-                        config.instagram_handle, exc)
-            channel_data["instagram"]["data_source"] = "apify_scrape_failed"
-
-        # Dedicated IG follower-count enricher — backfills when main scraper
-        # didn't return ownerFollowersCount.
-        if channel_data["instagram"].get("followers") is None:
-            try:
-                log.info("Apify IG followers fetch: handle=%r", config.instagram_handle)
-                _t = time.time()
-                ig_followers = apify_social.fetch_instagram_followers(config.instagram_handle)
-                log.info("TIMING  apify_instagram_followers %.2fs", time.time() - _t)
-                if ig_followers.get("followers") is not None:
-                    channel_data["instagram"]["followers"] = ig_followers["followers"]
-                    log.info("Instagram followers (Apify): %s",
-                             ig_followers["followers"])
-            except Exception as exc:
-                log.warning("Apify IG followers fetch failed for %r: %s",
-                            config.instagram_handle, exc)
-
-        # IG post-detail enricher — backfills when main scraper returned thin
-        # or empty post sample (rare but happens on private/new accounts).
-        if not channel_data["instagram"].get("recent_posts"):
-            try:
-                log.info("Apify IG posts fetch: handle=%r", config.instagram_handle)
-                _t = time.time()
-                ig_posts = apify_social.fetch_instagram_posts(config.instagram_handle)
-                log.info("TIMING  apify_instagram_posts   %.2fs", time.time() - _t)
-                if ig_posts.get("recent_posts"):
-                    channel_data["instagram"]["recent_posts"] = ig_posts["recent_posts"]
-                if ig_posts.get("posts_per_week") is not None:
-                    channel_data["instagram"]["posts_per_week"] = ig_posts["posts_per_week"]
-                if ig_posts.get("days_since_last_post") is not None:
-                    channel_data["instagram"]["days_since_last_post"] = ig_posts["days_since_last_post"]
-                log.info("Instagram posts (Apify): recent=%d ppw=%s",
-                         len(ig_posts.get("recent_posts", [])),
-                         ig_posts.get("posts_per_week"))
-            except Exception as exc:
-                log.warning("Apify IG posts fetch failed for %r: %s",
-                            config.instagram_handle, exc)
-
-    # TikTok — Apify is the only path (no Meta-equivalent for TikTok)
-    if config.tiktok_handle:
-        try:
-            log.info("Apify TikTok fetch: handle=%r", config.tiktok_handle)
-            _t = time.time()
-            tt_data = apify_social.fetch_tiktok(config.tiktok_handle)
-            log.info("TIMING  apify_tiktok            %.2fs", time.time() - _t)
-            _merge_social("tiktok", "TikTok", tt_data, _SOCIAL_KEYS)
-        except Exception as exc:
-            log.warning("Apify TikTok fetch failed for %r: %s",
-                        config.tiktok_handle, exc)
-            channel_data["tiktok"]["data_source"] = "apify_scrape_failed"
-
-    # X (Twitter) — Apify is the only path
-    if config.twitter_handle:
-        try:
-            log.info("Apify X fetch: handle=%r", config.twitter_handle)
-            _t = time.time()
-            tw_data = apify_social.fetch_twitter(config.twitter_handle)
-            log.info("TIMING  apify_twitter           %.2fs", time.time() - _t)
-            _merge_social("twitter", "X", tw_data, _SOCIAL_KEYS)
-        except Exception as exc:
-            log.warning("Apify X fetch failed for %r: %s",
-                        config.twitter_handle, exc)
-            channel_data["twitter"]["data_source"] = "apify_scrape_failed"
-
-        # Premium follower-count enricher — only fires as fallback when the
-        # main scraping_solutions actor didn't already produce a count. The
-        # kaitoeasy actor caps at maxFollowers=200 so it's less accurate than
-        # scraping_solutions (which we run at resultsLimit=5000); preserving
-        # the higher-fidelity number is more important than cross-checking.
-        if channel_data["twitter"].get("followers") is None:
-            try:
-                log.info("Apify X followers fetch: handle=%r", config.twitter_handle)
-                _t = time.time()
-                tw_followers = apify_social.fetch_twitter_followers(config.twitter_handle)
-                log.info("TIMING  apify_twitter_followers %.2fs", time.time() - _t)
-                if tw_followers.get("followers") is not None:
-                    channel_data["twitter"]["followers"] = tw_followers["followers"]
-                    log.info("X followers (premium fallback): %s",
-                             tw_followers["followers"])
-            except Exception as exc:
-                log.warning("Apify X followers fetch failed for %r: %s",
-                            config.twitter_handle, exc)
-
-        # X tweet timeline enricher — fills in posts_per_week + days_since_last_post
-        # since the followers/followings actor doesn't return tweet timeline.
-        try:
-            log.info("Apify X tweets fetch: handle=%r", config.twitter_handle)
-            _t = time.time()
-            tw_tweets = apify_social.fetch_twitter_tweets(config.twitter_handle)
-            log.info("TIMING  apify_twitter_tweets   %.2fs", time.time() - _t)
-            if tw_tweets.get("recent_posts"):
-                channel_data["twitter"]["recent_posts"] = tw_tweets["recent_posts"]
-            if tw_tweets.get("posts_per_week") is not None:
-                channel_data["twitter"]["posts_per_week"] = tw_tweets["posts_per_week"]
-            if tw_tweets.get("days_since_last_post") is not None:
-                channel_data["twitter"]["days_since_last_post"] = tw_tweets["days_since_last_post"]
-            log.info("X tweets (Apify): recent=%d ppw=%s days_since=%s",
-                     len(tw_tweets.get("recent_posts", [])),
-                     tw_tweets.get("posts_per_week"),
-                     tw_tweets.get("days_since_last_post"))
-        except Exception as exc:
-            log.warning("Apify X tweets fetch failed for %r: %s",
-                        config.twitter_handle, exc)
-
-    # Facebook — fallback when Meta Graph API didn't populate
-    if config.facebook_page_url and channel_data["facebook"].get("is_active") is not True:
-        try:
-            log.info("Apify FB fallback: page=%r", config.facebook_page_url)
-            _t = time.time()
-            fb_data = apify_social.fetch_facebook_posts(config.facebook_page_url)
-            log.info("TIMING  apify_facebook          %.2fs", time.time() - _t)
-            _merge_social("facebook", "Facebook", fb_data, _SOCIAL_KEYS)
-        except Exception as exc:
-            log.warning("Apify FB fetch failed for %r: %s",
-                        config.facebook_page_url, exc)
-            channel_data["facebook"]["data_source"] = "apify_scrape_failed"
-
-        # Page-level follower count — apify/facebook-posts-scraper is post-only
-        # so we run apify/facebook-followers-following-scraper as a separate
-        # actor. Same is_active gate so we don't burn the actor when Meta path
-        # already populated.
-        try:
-            log.info("Apify FB followers fetch: page=%r", config.facebook_page_url)
-            _t = time.time()
-            fb_followers = apify_social.fetch_facebook_followers(config.facebook_page_url)
-            log.info("TIMING  apify_facebook_followers %.2fs", time.time() - _t)
-            if fb_followers.get("followers") is not None:
-                channel_data["facebook"]["followers"] = fb_followers["followers"]
-                log.info("Facebook followers (Apify): %s",
-                         fb_followers["followers"])
-        except Exception as exc:
-            log.warning("Apify FB followers fetch failed for %r: %s",
-                        config.facebook_page_url, exc)
-
-    log.info("TIMING  PHASE1_social_collection  %.2fs", time.time() - phase1_start)
+    # ── 1e. Manual-only social workflow ────────────────────────────
+    # Third-party social enrichment has been removed. For platforms without
+    # first-party data sources, social metrics should be entered manually in
+    # the submission dashboard before report generation.
+    if not manual_mode:
+        log.info("Manual social workflow active — no social fallback scrapers will run")
 
     # ══ Phase 2: Website + SEO + GBP + Analytics in PARALLEL ══════
     #   These all need only the URL / config — no cross-dependencies.
@@ -1719,7 +1701,7 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
                 sorted(_merged_cv),
             )
 
-        # GBP signal upgrade — re-scan ALL pages crawled by Apify for review
+        # GBP signal upgrade — re-scan all crawled pages for review
         # CTAs, Maps links, Maps embeds, phone, address, schema. The original
         # GBPAuditor only checks the homepage and one heuristic secondary
         # path; sites with custom slugs (Swift Profit Systems' /about-elliot,
@@ -2002,112 +1984,43 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
         except Exception as drive_err:
             log.warning("Drive upload step failed (non-fatal): %s", drive_err)
 
-    # ── Resolve which file gets emailed ───────────────────────────
-    # Add-On 2: send the Smart Tease (4-page condensed) by default per Dave's
-    # GTM directive. Full report stays on disk for internal use.
-    # Routing rules:
-    #   - beta_docx_only=true            → DOCX attachment
-    #   - admin-portal-triggered audit   → full PDF (strategist QA review)
-    #   - intake-form-triggered audit    → Smart Tease (client-facing)
-    #   - SEND_FULL_REPORT=1 env var     → forces full PDF (escape hatch)
-    send_full = os.environ.get("SEND_FULL_REPORT", "").strip() == "1"
-    is_admin  = (getattr(config, "audit_source", "") == "admin_url_only")
-    if beta_docx_only:
-        report_attachment = docx_path
-        attachment_label  = "DOCX"
-    elif tease_path and not send_full and not is_admin:
-        report_attachment = tease_path
-        attachment_label  = "PDF (Smart Tease)"
-        log.info("Email attachment: Smart Tease (full report kept on disk at %s)", pdf_path)
-    else:
-        report_attachment = pdf_path
-        attachment_label  = "PDF (full report)" if is_admin else "PDF"
-        if is_admin:
-            log.info("Email attachment: full PDF (admin-portal trigger — strategist QA path)")
-
-    # ── Email report ──────────────────────────────────────────────
-    email_trigger_ts = datetime.utcnow().isoformat()
-    log.info("=== EMAIL DELIVERY TRIGGERED at %s ===", email_trigger_ts)
-    log.info("SENDGRID_API_KEY   : %s",
-             f"set ({len(os.environ.get('SENDGRID_API_KEY',''))} chars)"
-             if os.environ.get("SENDGRID_API_KEY") else "NOT SET")
-    log.info("Report attachment  : %s  format=%s  exists=%s",
-             report_attachment, attachment_label,
-             os.path.isfile(report_attachment) if report_attachment else False)
-
-    # 1. Send to the client
-    client_email_ok = False
-    if contact_email:
-        _t = time.time()
-        log.info("TIMING  sendgrid_trigger_start  → %s", contact_email)
-        client_email_ok = send_report(
-            report_path      = report_attachment,
-            client_name      = name,
-            overall_score    = overall_score,
-            overall_grade    = overall_grade,
-            to_addr          = contact_email,
-            attachment_label = attachment_label,
-        )
-        log.info("TIMING  sendgrid_client_send    %.2fs  result=%s",
-                 time.time() - _t, "SUCCESS" if client_email_ok else "FAILED")
-        if not client_email_ok:
-            log.error(
-                "CLIENT EMAIL FAILED — client %r (%s) did NOT receive their report. "
-                "%s at: %s. Fix SENDGRID_API_KEY or REPORT_EMAIL_PASSWORD and resend manually.",
-                name, contact_email, attachment_label, report_attachment,
-            )
-
-    # 2. Always send a copy to the GMG team inbox.
-    # Per Dave 2026-05-05: GMG inbox should ALWAYS receive the FULL PDF
-    # regardless of whether the client got the tease (form path) or the full
-    # PDF (admin path). Drive integration was abandoned in favour of inbox-
-    # delivered full reports. The local-Mac save flow is: GMG inbox → manual
-    # save to a folder.
-    gmg_inbox = os.environ.get("REPORT_EMAIL_TO", "gmg@goguerrilla.xyz").strip()
-    gmg_attachment = pdf_path or report_attachment   # prefer full PDF; fall back if missing
-    gmg_label = "PDF (full report — internal)" if pdf_path else attachment_label
-    # Removed the != contact_email guard 2026-05-05 — when Dave audits GMG itself
-    # the client and gmg inboxes are the same address, but he still wants the
-    # full PDF in addition to the tease the client receives. Tradeoff: if the
-    # client IS the GMG inbox, they receive two emails (tease + full).
-    if gmg_inbox and gmg_attachment:
-        _t = time.time()
-        ok2 = send_report(
-            report_path      = gmg_attachment,
-            client_name      = name,
-            overall_score    = overall_score,
-            overall_grade    = overall_grade,
-            to_addr          = gmg_inbox,
-            attachment_label = gmg_label,
-        )
-        log.info(
-            "TIMING  sendgrid_gmg_send       %.2fs  result=%s  attachment=%s",
-            time.time() - _t, "SUCCESS" if ok2 else "FAILED", gmg_label,
-        )
-        if not ok2:
-            log.error(
-                "GMG TEAM EMAIL FAILED — team copy for client %r not delivered to %s.",
-                name, gmg_inbox,
-            )
+    # ── Resolve final downloadable artifacts ─────────────────────
+    report_attachment = pdf_path or docx_path
+    attachment_label = "PDF" if pdf_path else "DOCX"
 
     log.info("TIMING  PHASE4_ai_pdf_email       %.2fs", time.time() - phase4_start)
 
-    # ── Save to DB ────────────────────────────────────────────────
+    # ── Save legacy audit history ────────────────────────────────
     _t = time.time()
     try:
         row_id = save_audit_result(
-            client_name   = name,
-            email         = contact_email,
-            business_type = config.client_industry,
-            website       = config.website_url,
-            audit_data    = audit_data,
-            ai_insights   = audit_data.get("ai_insights", {}),
-            report_path   = report_attachment,
-            gbp_place_id  = audit_data.get("gbp", {}).get("place_id", ""),
+            client_name=name,
+            email=contact_email,
+            business_type=config.client_industry,
+            website=config.website_url,
+            audit_data=audit_data,
+            ai_insights=audit_data.get("ai_insights", {}),
+            report_path=report_attachment or "",
+            gbp_place_id=audit_data.get("gbp", {}).get("place_id", ""),
         )
         log.info("TIMING  db_save                 %.2fs  row=#%s", time.time() - _t, row_id)
     except Exception as e:
         log.warning("DB save failed (%.2fs): %s", time.time() - _t, e)
+
+    if submission_id is not None:
+        try:
+            update_submission(
+                submission_id,
+                status="Completed",
+                report_path=pdf_path or "",
+                docx_path=docx_path or "",
+                audit_score=int(overall_score) if overall_score is not None else None,
+                audit_grade=overall_grade,
+                generated_at=_now_iso(),
+                last_error="",
+            )
+        except Exception as exc:
+            log.warning("Submission update failed for #%s: %s", submission_id, exc)
 
     # ── Log rate limit ────────────────────────────────────────────
     try:
@@ -2115,18 +2028,13 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
     except Exception:
         pass
 
-    # ── Admin notification email ──────────────────────────────────
+    # ── Internal admin notification (SMTP only) ──────────────────
     try:
-        admin_notify = os.environ.get("ADMIN_NOTIFY_EMAIL", "gmg@goguerrilla.xyz").strip()
-        from_addr    = (os.environ.get("SENDGRID_FROM_EMAIL")
-                        or os.environ.get("REPORT_EMAIL_FROM", "")).strip()
-        sg_key       = os.environ.get("SENDGRID_API_KEY", "").strip()
-        if admin_notify and sg_key and from_addr:
-            _elapsed  = round(time.time() - audit_wall_start, 1)
-            pdf_info  = (f"{pdf_path} ({os.path.getsize(pdf_path):,} bytes)"
-                         if pdf_path and os.path.isfile(pdf_path) else "not generated")
-            docx_info = (f"{docx_path} ({os.path.getsize(docx_path):,} bytes)"
-                         if docx_path and os.path.isfile(docx_path) else "not generated")
+        admin_notify = (os.environ.get("ADMIN_NOTIFY_EMAIL") or os.environ.get("REPORT_EMAIL_TO") or "").strip()
+        if admin_notify:
+            _elapsed = round(time.time() - audit_wall_start, 1)
+            pdf_info = (f"{pdf_path} ({os.path.getsize(pdf_path):,} bytes)" if pdf_path and os.path.isfile(pdf_path) else "not generated")
+            docx_info = (f"{docx_path} ({os.path.getsize(docx_path):,} bytes)" if docx_path and os.path.isfile(docx_path) else "not generated")
             body = (
                 f"C.A.S.H. Audit Complete\n"
                 f"{'─' * 40}\n"
@@ -2134,28 +2042,13 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
                 f"Website  : {config.website_url or config.linktree_url or '—'}\n"
                 f"Client   : {contact_email or '—'}\n"
                 f"Source   : {getattr(config, 'audit_source', '—')}\n"
-                f"\n"
+                f"Status   : {'Ready for manual review and download' if manual_mode else 'Audit completed'}\n\n"
                 f"Score    : {overall_score}/100  Grade: {overall_grade}\n"
-                f"Time     : {_elapsed}s\n"
-                f"\n"
+                f"Time     : {_elapsed}s\n\n"
                 f"PDF      : {pdf_info}\n"
                 f"DOCX     : {docx_info}\n"
             )
-            requests.post(
-                "https://api.sendgrid.com/v3/mail/send",
-                headers={
-                    "Authorization": f"Bearer {sg_key}",
-                    "Content-Type":  "application/json",
-                },
-                json={
-                    "personalizations": [{"to": [{"email": admin_notify}]}],
-                    "from":    {"email": from_addr},
-                    "subject": f"New C.A.S.H. Report Generated — {name}",
-                    "content": [{"type": "text/plain", "value": body}],
-                },
-                timeout=10,
-            )
-            log.info("Admin notification sent → %s", admin_notify)
+            _send_smtp_message(admin_notify, f"C.A.S.H. Report Generated — {name}", body)
     except Exception as e:
         log.warning("Admin notification failed (non-critical): %s", e)
 
@@ -2166,11 +2059,17 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
 
 def _audit_thread(config: ClientConfig, rl: RateLimiter,
                   contact_email: str, website_url: str,
-                  ip_address: str | None, submission_token: str):
+                  ip_address: str | None, submission_token: str,
+                  submission_id: int | None = None):
     """Thread wrapper — catches all exceptions so the server never crashes."""
     try:
-        _run_client_audit(config, rl, contact_email, website_url, ip_address)
+        _run_client_audit(config, rl, contact_email, website_url, ip_address, submission_id)
     except Exception:
+        if submission_id is not None:
+            try:
+                update_submission(submission_id, status="Research Required", last_error=traceback.format_exc()[:5000])
+            except Exception:
+                pass
         log.error("Audit failed for token=%s:\n%s", submission_token,
                   traceback.format_exc())
 
@@ -2386,26 +2285,74 @@ def health():
     })
 
 
+def _save_submission_from_parsed(parsed: dict, *, source: str,
+                                 raw_payload: dict | None = None,
+                                 manual_research: dict | None = None) -> tuple[int, ClientConfig]:
+    config = build_config_from_parsed(parsed)
+    submission_id = create_submission(
+        source=source,
+        client_name=config.client_name or parsed.get("business_name", "Unknown Client"),
+        email=config.contact_email,
+        phone_number=config.phone_number,
+        marketing_consent=config.marketing_consent,
+        business_type=config.client_industry,
+        website=config.website_url or config.linktree_url,
+        intake_payload=raw_payload or parsed,
+        normalized_payload=parsed,
+        manual_research=manual_research or _submission_manual_defaults(),
+        report_notes="",
+        status="New Submission",
+    )
+    return submission_id, config
+
+
+def _submission_response(submission_id: int):
+    return {
+        "status": "accepted",
+        "submission_id": submission_id,
+        "message": "Thanks — your request was received and is now queued for manual review.",
+    }
+
+
+def _launch_submission_audit(submission_id: int) -> None:
+    submission = get_submission_by_id(submission_id)
+    if not submission:
+        raise ValueError(f"Submission #{submission_id} not found")
+
+    parsed = submission.get("normalized_payload") or {}
+    config = build_config_from_parsed(parsed)
+    config.audit_source = "manual_submission"
+    channel_data = _apply_manual_submission_data(config, submission.get("manual_research") or {})
+    config.preloaded_channel_data = channel_data
+
+    rl = RateLimiter(bypass=True)
+    update_submission(submission_id, status="Generating", last_error="")
+    token = f"submission-{submission_id}-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+    t = threading.Thread(
+        target=_audit_thread,
+        args=(config, rl, config.contact_email, config.website_url or config.linktree_url, None, token, submission_id),
+        daemon=True,
+        name=f"submission-audit-{submission_id}",
+    )
+    t.start()
+    log.info("Submission audit launched — submission_id=%s  client=%r", submission_id, config.client_name)
+
+
 @app.route("/webhook", methods=["POST"])
 def webhook():
     """
     Typeform webhook endpoint.
-    1. Verify HMAC signature (if TYPEFORM_WEBHOOK_SECRET is set).
-    2. Parse payload and build ClientConfig.
-    3. Rate-limit check.
-    4. Return 200 immediately — audit runs in a background thread.
+    Validates the payload, rate-limits it, saves it immediately, and returns
+    without starting automatic client delivery.
     """
     raw_body = request.get_data()
-    secret   = os.environ.get("TYPEFORM_WEBHOOK_SECRET", "")
+    secret = os.environ.get("TYPEFORM_WEBHOOK_SECRET", "")
 
-    # ── Signature check ───────────────────────────────────────────
-    sig_header = request.headers.get("Typeform-Signature", "") or \
-                 request.headers.get("X-Typeform-Signature", "")
+    sig_header = request.headers.get("Typeform-Signature", "") or request.headers.get("X-Typeform-Signature", "")
     if not _verify_typeform_signature(raw_body, sig_header, secret):
         log.warning("Webhook rejected — invalid signature")
         return jsonify({"error": "invalid signature"}), 401
 
-    # ── Parse JSON ────────────────────────────────────────────────
     try:
         payload = json.loads(raw_body)
     except json.JSONDecodeError as e:
@@ -2418,11 +2365,10 @@ def webhook():
         return jsonify({"status": "ignored", "event_type": event_type}), 200
 
     form_resp = payload.get("form_response", {})
-    token     = form_resp.get("token", "unknown")
+    token = form_resp.get("token", "unknown")
     submitted = form_resp.get("submitted_at", "")
     log.info("Typeform submission received — token=%s  submitted_at=%s", token, submitted)
 
-    # ── Parse fields ──────────────────────────────────────────────
     try:
         parsed = parse_typeform_payload(payload)
     except Exception as e:
@@ -2430,61 +2376,37 @@ def webhook():
         return jsonify({"error": "field parsing failed"}), 500
 
     if not parsed.get("contact_email"):
-        log.warning("Submission missing contact_email — cannot run audit")
+        log.warning("Submission missing contact_email — cannot save")
         return jsonify({"error": "contact_email is required"}), 422
 
-    # ── Build config ──────────────────────────────────────────────
     try:
         config = build_config_from_parsed(parsed)
     except Exception as e:
         log.error("Config build failed: %s", e)
         return jsonify({"error": "config build failed"}), 500
 
-    config.audit_source = "full_intake"
-
     contact_email = config.contact_email
-    website_url   = config.website_url or config.linktree_url
-    visitor_ip    = _visitor_ip(request)
+    website_url = config.website_url or config.linktree_url
+    visitor_ip = _visitor_ip(request)
 
-    log.info("Client: %r  email: %s  url: %s  ip: %s",
-             config.client_name, contact_email, website_url, visitor_ip)
-
-    # ── Rate limit check ──────────────────────────────────────────
     rl = RateLimiter()
-    allowed, reason = rl.check(
-        email       = contact_email,
-        website_url = website_url,
-        ip_address  = visitor_ip,
-    )
+    allowed, reason = rl.check(email=contact_email, website_url=website_url, ip_address=visitor_ip)
     if not allowed:
-        # Structured abuse signal — grep with `[ABUSE_SIGNAL] type=rate_limit`.
         _log_abuse_signal(
             "rate_limit",
-            endpoint   = "/intake",
-            ip         = visitor_ip,
-            email      = contact_email,
-            domain     = (website_url or "").split("//")[-1].split("/")[0],
-            reason     = reason.split("\n")[0],
+            endpoint="/intake",
+            ip=visitor_ip,
+            email=contact_email,
+            domain=(website_url or "").split("//")[-1].split("/")[0],
+            reason=reason.split("\n")[0],
         )
         _send_rejection_email(contact_email, config.client_name, reason)
         return jsonify({"status": "rate_limited", "message": reason}), 429
 
-    # ── Launch audit in background thread ─────────────────────────
-    t = threading.Thread(
-        target   = _audit_thread,
-        args     = (config, rl, contact_email, website_url,
-                    visitor_ip, token),
-        daemon   = True,
-        name     = f"audit-{token[:8]}",
-    )
-    t.start()
-    log.info("Audit thread launched — token=%s  client=%r", token, config.client_name)
-
-    return jsonify({
-        "status":  "accepted",
-        "message": "Audit started — report will be emailed when complete.",
-        "token":   token,
-    }), 202
+    submission_id, _ = _save_submission_from_parsed(parsed, source="typeform_webhook", raw_payload=payload)
+    _notify_admin_new_submission(submission_id, config.client_name, contact_email, website_url, "typeform_webhook")
+    log.info("Submission saved — token=%s  submission_id=%s", token, submission_id)
+    return jsonify(_submission_response(submission_id)), 202
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -2501,11 +2423,7 @@ def cash_report_preflight():
 def cash_report():
     """
     Plain-JSON endpoint for the Wix CASH Report submission form.
-    Accepts these fields:
-      business_name, website_url, target_market, ad_budget,
-      email_list_size, email_frequency, competitors,
-      biggest_challenge, contact_email, phone, marketing_consent
-    Returns 202 immediately; audit runs in a background thread.
+    Saves the submission immediately for manual review instead of launching the audit.
     """
     try:
         data = request.get_json(force=True, silent=True)
@@ -2515,45 +2433,60 @@ def cash_report():
     if not data:
         return _add_cors(jsonify({"success": False, "message": "Invalid or missing JSON body"})), 400
 
-    # Map Wix field names → internal parsed-field dict
     parsed = {
-        "business_name":      str(data.get("business_name", "")).strip(),
-        "website_url":        str(data.get("website_url", "")).strip(),
-        "target_market":      str(data.get("target_market", "")).strip(),
-        "monthly_ad_budget":  str(data.get("ad_budget", "0")).strip(),
-        "email_list_size":    str(data.get("email_list_size", "0")).strip(),
-        "email_frequency":    str(data.get("email_frequency", "")).strip(),
-        "competitor_urls":    str(data.get("competitors", "")).strip(),
-        "biggest_challenge":  str(data.get("biggest_challenge", "")).strip(),
-        "contact_email":      str(data.get("contact_email", "")).strip(),
-        "phone":              str(data.get("phone", "")).strip(),
-        "marketing_consent":  str(data.get("marketing_consent", "no")).strip(),
+        "business_name": str(data.get("business_name", "")).strip(),
+        "website_url": str(data.get("website_url", "")).strip(),
+        "target_market": str(data.get("target_market", "")).strip(),
+        "monthly_ad_budget": str(data.get("ad_budget", "0")).strip(),
+        "email_list_size": str(data.get("email_list_size", "0")).strip(),
+        "email_frequency": str(data.get("email_frequency", "")).strip(),
+        "competitor_urls": str(data.get("competitors", "")).strip(),
+        "biggest_challenge": str(data.get("biggest_challenge", "")).strip(),
+        "contact_email": str(data.get("contact_email", "")).strip(),
+        "phone": str(data.get("phone", "")).strip(),
+        "marketing_consent": str(data.get("marketing_consent", "no")).strip(),
+        "linkedin_url": str(data.get("linkedin_url", "")).strip(),
+        "instagram_handle": str(data.get("instagram_handle", "")).strip(),
+        "facebook_page_url": str(data.get("facebook_page_url", "")).strip(),
+        "youtube_channel_url": str(data.get("youtube_channel_url", "")).strip(),
+        "tiktok_handle": str(data.get("tiktok_handle", "")).strip(),
+        "twitter_handle": str(data.get("twitter_handle", "")).strip(),
+        "linkedin_followers": str(data.get("linkedin_followers", "")).strip(),
+        "linkedin_posts_per_week": str(data.get("linkedin_posts_per_week", "")).strip(),
+        "linkedin_days_since_last_post": str(data.get("linkedin_days_since_last_post", "")).strip(),
+        "instagram_followers": str(data.get("instagram_followers", "")).strip(),
+        "instagram_posts_per_week": str(data.get("instagram_posts_per_week", "")).strip(),
+        "instagram_days_since_last_post": str(data.get("instagram_days_since_last_post", "")).strip(),
+        "facebook_followers": str(data.get("facebook_followers", "")).strip(),
+        "facebook_posts_per_week": str(data.get("facebook_posts_per_week", "")).strip(),
+        "facebook_days_since_last_post": str(data.get("facebook_days_since_last_post", "")).strip(),
+        "youtube_followers": str(data.get("youtube_followers", "")).strip(),
+        "youtube_posts_per_week": str(data.get("youtube_posts_per_week", "")).strip(),
+        "youtube_days_since_last_post": str(data.get("youtube_days_since_last_post", "")).strip(),
+        "tiktok_followers": str(data.get("tiktok_followers", "")).strip(),
+        "tiktok_posts_per_week": str(data.get("tiktok_posts_per_week", "")).strip(),
+        "tiktok_days_since_last_post": str(data.get("tiktok_days_since_last_post", "")).strip(),
+        "twitter_followers": str(data.get("twitter_followers", "")).strip(),
+        "twitter_posts_per_week": str(data.get("twitter_posts_per_week", "")).strip(),
+        "twitter_days_since_last_post": str(data.get("twitter_days_since_last_post", "")).strip(),
+        "general_notes": str(data.get("general_notes", "")).strip(),
     }
 
     if not parsed["contact_email"]:
         return _add_cors(jsonify({"success": False, "message": "contact_email is required"})), 422
 
-    log.info("Wix form submission — email=%s  business=%r",
-             parsed["contact_email"], parsed["business_name"])
+    log.info("Wix form submission — email=%s  business=%r", parsed["contact_email"], parsed["business_name"])
 
-    # Anti-spam gate (per Dave 2026-07-13): silently drop obvious bot
-    # submissions — random-alphanumeric business names + no-TLD URLs
-    # were consuming Apify + email spend and burning sender reputation
-    # on gmail-dot-obfuscated addresses. Return a generic 202 so the bot
-    # gets no feedback that we detected it; no audit thread, no client
-    # email, no rate-limiter write.
-    is_bot, bot_reason = _looks_like_bot_submission(
-        parsed["business_name"], parsed["website_url"]
-    )
+    is_bot, bot_reason = _looks_like_bot_submission(parsed["business_name"], parsed["website_url"])
     if is_bot:
         _log_abuse_signal(
             "garbage_input",
-            endpoint  = "/cash-report",
-            ip        = _visitor_ip(request),
-            email     = parsed["contact_email"],
-            business  = parsed["business_name"][:40],
-            url       = parsed["website_url"][:80],
-            reason    = bot_reason,
+            endpoint="/cash-report",
+            ip=_visitor_ip(request),
+            email=parsed["contact_email"],
+            business=parsed["business_name"][:40],
+            url=parsed["website_url"][:80],
+            reason=bot_reason,
         )
         return _add_cors(jsonify({"success": True, "message": "Report request received"})), 202
 
@@ -2576,59 +2509,43 @@ def cash_report():
         log.error("Config build failed for Wix submission: %s", e)
         return _add_cors(jsonify({"success": False, "message": "Submission failed"})), 500
 
-    config.audit_source = "full_intake"
-
     contact_email = config.contact_email
-    website_url   = config.website_url or config.linktree_url
+    website_url = config.website_url or config.linktree_url
     visitor_ip = _visitor_ip(request)
 
-    # Rate limit check
     rl = RateLimiter()
-    allowed, reason = rl.check(
-        email       = contact_email,
-        website_url = website_url,
-        ip_address  = visitor_ip,
-    )
+    allowed, reason = rl.check(email=contact_email, website_url=website_url, ip_address=visitor_ip)
     if not allowed:
         log.info("Rate limit blocked Wix submission: %s  ip=%s", contact_email, visitor_ip)
-        # Structured abuse signal — grep with `[ABUSE_SIGNAL] type=rate_limit`.
         _log_abuse_signal(
             "rate_limit",
-            endpoint   = "/cash-report",
-            ip         = visitor_ip,
-            email      = contact_email,
-            domain     = (website_url or "").split("//")[-1].split("/")[0],
-            reason     = reason.split("\n")[0],
+            endpoint="/cash-report",
+            ip=visitor_ip,
+            email=contact_email,
+            domain=(website_url or "").split("//")[-1].split("/")[0],
+            reason=reason.split("\n")[0],
         )
         _send_rejection_email(contact_email, config.client_name, reason)
-        # Per Dave 2026-05-15: when the rate limiter blocks a Wix
-        # submission, the form was returning a generic "Too many
-        # submissions" string with no specific reason — Dave thought a
-        # submission was silently lost when he tried to re-run Horizon
-        # Advisers. Return the structured reason so a Wix form that
-        # displays response.message OR checks the rate_limited flag
-        # can surface a meaningful warning ("audited on YYYY-MM-DD,
-        # next audit available after YYYY-MM-DD") to the submitter
-        # immediately. The email rejection path stays intact.
         return _add_cors(jsonify({
-            "success":      False,
+            "success": False,
             "rate_limited": True,
-            "reason_type":  "rate_limit",
-            "message":      reason,
+            "reason_type": "rate_limit",
+            "message": reason,
         })), 429
 
-    # Launch audit in background thread
-    token = f"wix-{contact_email}-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
-    t = threading.Thread(
-        target = _audit_thread,
-        args   = (config, rl, contact_email, website_url, visitor_ip, token),
-        daemon = True,
-        name   = f"wix-audit-{contact_email[:12]}",
+    manual_research = _manual_research_from_flat_fields(parsed)
+    submission_id, _ = _save_submission_from_parsed(
+        parsed,
+        source="wix_form",
+        raw_payload=data,
+        manual_research=manual_research,
     )
-    t.start()
-    log.info("Wix audit thread launched — client=%r  email=%s", config.client_name, contact_email)
-
-    return _add_cors(jsonify({"success": True, "message": "Report request received"})), 202
+    _notify_admin_new_submission(submission_id, config.client_name, contact_email, website_url, "wix_form")
+    return _add_cors(jsonify({
+        "success": True,
+        "submission_id": submission_id,
+        "message": "Thanks — your request was received. We’ll review it and send your report after a manual quality check.",
+    })), 202
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -2766,174 +2683,263 @@ _DASHBOARD_PAGE = """\
 <title>CASH Admin Portal</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
-     background:#0f172a;color:#e2e8f0}
-header{background:#1e293b;border-bottom:1px solid #334155;
-       padding:16px 32px;display:flex;align-items:center;justify-content:space-between}
-header h1{font-size:1.1rem;font-weight:700;color:#f8fafc}
-header a{font-size:.8rem;color:#94a3b8;text-decoration:none}
-header a:hover{color:#f1f5f9}
-main{padding:32px;max-width:1500px;margin:0 auto}
-.section-title{font-size:.75rem;font-weight:600;color:#94a3b8;
-               text-transform:uppercase;letter-spacing:.06em;margin-bottom:14px}
-.card{background:#1e293b;border:1px solid #334155;border-radius:12px;
-      padding:24px;margin-bottom:28px}
-.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:28px}
-.stat{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:20px}
-.stat .val{font-size:2rem;font-weight:700;color:#f8fafc}
-.stat .lbl{font-size:.8rem;color:#94a3b8;margin-top:4px}
-.trigger-form{display:grid;grid-template-columns:1fr 1fr 1fr auto;
-              gap:12px;align-items:end}
-label{display:block;font-size:.75rem;font-weight:600;color:#94a3b8;
-      text-transform:uppercase;letter-spacing:.05em;margin-bottom:5px}
-input[type=text],input[type=email],input[type=url]{
-  width:100%;padding:9px 12px;background:#0f172a;
-  border:1px solid #475569;border-radius:7px;color:#f1f5f9;font-size:.9rem}
-input:focus{outline:none;border-color:#6366f1}
-.btn{padding:10px 20px;background:#6366f1;border:none;border-radius:7px;
-     color:#fff;font-size:.9rem;font-weight:600;cursor:pointer;
-     white-space:nowrap;height:38px}
-.btn:hover{background:#4f46e5}
-table{width:100%;border-collapse:collapse;font-size:.875rem}
-th{text-align:left;padding:10px 12px;font-size:.72rem;font-weight:600;
-   color:#94a3b8;text-transform:uppercase;letter-spacing:.05em;
-   border-bottom:1px solid #334155}
-td{padding:11px 12px;border-bottom:1px solid #1e293b33;
-   color:#cbd5e1;vertical-align:middle}
-tr:last-child td{border-bottom:none}
-tr:hover td{background:#ffffff08}
-.ok{color:#4ade80;font-weight:600}
-.pending{color:#fbbf24;font-weight:600}
-.sent{color:#4ade80}
-.nosent{color:#475569}
-.flash{padding:12px 16px;border-radius:8px;margin-bottom:20px;font-size:.875rem}
-.flash-ok{background:#14532d;color:#4ade80;border:1px solid #16a34a}
-.flash-err{background:#450a0a;color:#f87171;border:1px solid #b91c1c}
-a.ul{color:#818cf8;text-decoration:none;font-size:.82rem}
-a.ul:hover{text-decoration:underline}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0f172a;color:#e2e8f0}
+a{color:#93c5fd;text-decoration:none} a:hover{text-decoration:underline}
+header{background:#1e293b;border-bottom:1px solid #334155;padding:16px 24px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+header h1{font-size:1.05rem;color:#f8fafc}
+main{max-width:1500px;margin:0 auto;padding:24px}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;margin-bottom:20px}
+.section-title{font-size:.78rem;font-weight:700;color:#94a3b8;text-transform:uppercase;letter-spacing:.06em;margin-bottom:14px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:20px}
+.stat{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:18px}.stat .val{font-size:1.7rem;font-weight:700}.stat .lbl{font-size:.8rem;color:#94a3b8;margin-top:3px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+label{display:block;font-size:.74rem;font-weight:700;color:#94a3b8;text-transform:uppercase;letter-spacing:.05em;margin-bottom:5px}
+input[type=text],input[type=email],input[type=url],select,textarea{width:100%;padding:10px 12px;background:#0f172a;border:1px solid #475569;border-radius:8px;color:#f1f5f9;font-size:.92rem;outline:none}
+input:focus,select:focus,textarea:focus{border-color:#6366f1}
+textarea{min-height:100px;resize:vertical}
+.btn-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.btn{display:inline-block;padding:10px 16px;background:#6366f1;border:none;border-radius:8px;color:#fff;font-size:.92rem;font-weight:700;cursor:pointer}.btn.alt{background:#334155}.btn.good{background:#166534}
+.table-wrap{overflow:auto} table{width:100%;border-collapse:collapse;font-size:.88rem} th,td{text-align:left;padding:10px 12px;border-bottom:1px solid #233045;vertical-align:top} th{font-size:.72rem;color:#94a3b8;text-transform:uppercase;letter-spacing:.05em}
+.badge{display:inline-block;padding:4px 9px;border-radius:999px;font-size:.75rem;font-weight:700}.badge-new{background:#1d4ed833;color:#93c5fd}.badge-research{background:#78350f33;color:#fbbf24}.badge-ready{background:#064e3b55;color:#6ee7b7}.badge-generating{background:#4c1d9555;color:#c4b5fd}.badge-complete{background:#14532d55;color:#86efac}.badge-delivered{background:#0f766e55;color:#5eead4}
+.flash{padding:12px 16px;border-radius:8px;margin-bottom:20px;font-size:.9rem}.flash-ok{background:#14532d;color:#bbf7d0;border:1px solid #16a34a}.flash-err{background:#450a0a;color:#fecaca;border:1px solid #b91c1c}
+.muted{color:#94a3b8}.small{font-size:.84rem}.split{display:grid;grid-template-columns:1.3fr .9fr;gap:20px}.kv{display:grid;grid-template-columns:180px 1fr;gap:8px 14px}.kv div:nth-child(odd){color:#94a3b8}.code{background:#020617;border:1px solid #1e293b;border-radius:8px;padding:12px;white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.83rem}
+@media (max-width: 980px){.stats,.grid,.grid-3,.split{grid-template-columns:1fr}.kv{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
 <header>
   <h1>C.A.S.H. Admin Portal</h1>
-  <a href="/admin/logout">Sign out</a>
+  <div class="btn-row"><a href="/admin" class="muted">Dashboard</a><a href="/admin/logout" class="muted">Sign out</a></div>
 </header>
-<main>
-  __FLASH__
-  <div class="stats">
-    <div class="stat"><div class="val">__TOTAL__</div><div class="lbl">Total Audits</div></div>
-    <div class="stat"><div class="val">__COMPLETE__</div><div class="lbl">Completed</div></div>
-    <div class="stat"><div class="val">__EMAILS__</div><div class="lbl">Emails Sent</div></div>
-  </div>
-  <div class="card">
-    <div class="section-title">Trigger New Audit</div>
-    <form method="POST" action="/admin/trigger" class="trigger-form">
-      <div>
-        <label>Business Name</label>
-        <input type="text" name="business_name" placeholder="Acme Corp">
-      </div>
-      <div>
-        <label>Website URL</label>
-        <input type="text" name="website_url" placeholder="https://example.com">
-      </div>
-      <div>
-        <label>Contact Email</label>
-        <input type="text" name="contact_email" placeholder="client@example.com">
-      </div>
-      <div>
-        <label>Target Market / ICP</label>
-        <textarea name="target_market" rows="2" placeholder="Who is this client's ideal customer? e.g. 'B2B SaaS founders, $1-10M ARR'"></textarea>
-      </div>
-      <div>
-        <label>Competitor URLs (comma- or newline-separated)</label>
-        <textarea name="competitor_urls" rows="2" placeholder="https://competitor-a.com, https://competitor-b.com, https://competitor-c.com"></textarea>
-      </div>
-      <div>
-        <label>Monthly Ad Budget ($)</label>
-        <input type="text" name="monthly_ad_budget" placeholder="0">
-      </div>
-      <div>
-        <label>Email List Size</label>
-        <input type="text" name="email_list_size" placeholder="0">
-      </div>
-      <div>
-        <label>Email Send Frequency</label>
-        <input type="text" name="email_frequency" placeholder="weekly | biweekly | monthly | quarterly | never">
-      </div>
-      <div>
-        <button type="submit" class="btn">&#9654; Run Audit</button>
-      </div>
-    </form>
-  </div>
-  <div class="card">
-    <div class="section-title">All Audits (__TOTAL__)</div>
-    <table>
-      <thead>
-        <tr>
-          <th>#</th><th>Client</th><th>Email</th><th>Website</th>
-          <th>Score</th><th>Grade</th><th>Date</th>
-          <th>Status</th><th>Email Sent</th>
-        </tr>
-      </thead>
-      <tbody>__ROWS__</tbody>
-    </table>
-  </div>
-</main>
+<main>__BODY__</main>
 </body>
 </html>"""
 
 
-def _build_admin_html(rows: list, flash: str = "", flash_type: str = "ok") -> str:
-    total    = len(rows)
-    complete = sum(1 for r in rows if r.get("audit_grade"))
-    sent     = sum(1 for r in rows if r.get("email") and r.get("audit_grade"))
+def _e(value: Any) -> str:
+    return html.escape("" if value is None else str(value))
 
-    flash_html = ""
-    if flash:
-        cls = "flash-ok" if flash_type == "ok" else "flash-err"
-        flash_html = f'<div class="flash {cls}">{flash}</div>'
 
+def _status_badge(status: str) -> str:
+    status = status or "New Submission"
+    slug = {
+        "New Submission": "badge-new",
+        "Research Required": "badge-research",
+        "Ready to Generate": "badge-ready",
+        "Generating": "badge-generating",
+        "Pending Review": "badge-generating",
+        "Completed": "badge-complete",
+        "Delivered": "badge-delivered",
+    }.get(status, "badge-new")
+    return f'<span class="badge {slug}">{_e(status)}</span>'
+
+
+def _flash_html(flash: str, flash_type: str) -> str:
+    if not flash:
+        return ""
+    cls = "flash-ok" if flash_type == "ok" else "flash-err"
+    return f'<div class="flash {cls}">{_e(flash)}</div>'
+
+
+def _safe_site_link(url: str) -> str:
+    if not url:
+        return "&#8212;"
+    disp = url if len(url) <= 46 else url[:46] + "…"
+    return f'<a href="{_e(url)}" target="_blank">{_e(disp)}</a>'
+
+
+def _admin_shell(body_html: str) -> str:
+    return _DASHBOARD_PAGE.replace("__BODY__", body_html)
+
+
+def _render_submission_rows(rows: list[dict]) -> str:
     table_html = ""
-    for r in rows:
-        status    = "Complete" if r.get("audit_grade") else "Pending"
-        stat_cls  = "ok" if status == "Complete" else "pending"
-        is_sent   = bool(r.get("email") and r.get("audit_grade"))
-        sent_html = "&#10003; Sent" if is_sent else "&#8212;"
-        sent_cls  = "sent" if is_sent else "nosent"
-        score     = r.get("audit_score") or "&#8212;"
-        grade     = r.get("audit_grade") or "&#8212;"
-        website   = r.get("website") or ""
-        site_disp = (website[:38] + "…") if len(website) > 38 else website
-        site_html = (f'<a class="ul" href="{website}" target="_blank">{site_disp}</a>'
-                     if website else "&#8212;")
-        date_val  = (r.get("audit_date") or r.get("created_at") or "")[:10] or "&#8212;"
+    for row in rows:
+        website = row.get("website") or ""
+        report_path = row.get("report_path") or ""
+        docx_path = row.get("docx_path") or ""
+        downloads = []
+        if report_path:
+            downloads.append(f"<a href='/admin/submission/{row.get('id')}/download/pdf'>PDF</a>")
+        if docx_path:
+            downloads.append(f"<a href='/admin/submission/{row.get('id')}/download/docx'>DOCX</a>")
+        downloads_html = " · ".join(downloads) if downloads else "<span class='muted'>Pending</span>"
         table_html += (
             f"<tr>"
-            f"<td>{r.get('id', '&#8212;')}</td>"
-            f"<td>{r.get('client_name', '&#8212;')}</td>"
-            f"<td>{r.get('email') or '&#8212;'}</td>"
-            f"<td>{site_html}</td>"
-            f"<td style='text-align:center'>{score}</td>"
-            f"<td style='text-align:center;font-weight:700'>{grade}</td>"
-            f"<td>{date_val}</td>"
-            f"<td class='{stat_cls}'>{status}</td>"
-            f"<td class='{sent_cls}'>{sent_html}</td>"
+            f"<td>{row.get('id')}</td>"
+            f"<td><a href='/admin/submission/{row.get('id')}'>{_e(row.get('client_name') or '—')}</a></td>"
+            f"<td>{_e(row.get('email') or '—')}</td>"
+            f"<td>{_safe_site_link(website)}</td>"
+            f"<td>{_status_badge(row.get('status') or 'New Submission')}</td>"
+            f"<td>{_e(row.get('audit_score') or '—')}</td>"
+            f"<td>{_e(row.get('audit_grade') or '—')}</td>"
+            f"<td>{_e((row.get('created_at') or '')[:10] or '—')}</td>"
+            f"<td>{downloads_html}</td>"
             f"</tr>"
         )
     if not table_html:
-        table_html = (
-            '<tr><td colspan="9" style="text-align:center;color:#64748b;'
-            'padding:32px">No audits yet.</td></tr>'
-        )
+        table_html = "<tr><td colspan='9' class='muted' style='padding:30px;text-align:center'>No submissions yet.</td></tr>"
+    return table_html
 
-    return (
-        _DASHBOARD_PAGE
-        .replace("__FLASH__",    flash_html)
-        .replace("__TOTAL__",    str(total))
-        .replace("__COMPLETE__", str(complete))
-        .replace("__EMAILS__",   str(sent))
-        .replace("__ROWS__",     table_html)
+
+def _build_admin_html(rows: list, flash: str = "", flash_type: str = "ok") -> str:
+    total = len(rows)
+    ready = sum(1 for r in rows if (r.get("status") or "") in {"Ready to Generate", "Research Required", "New Submission"})
+    generating = sum(1 for r in rows if (r.get("status") or "") in {"Generating", "Pending Review"})
+    completed = sum(1 for r in rows if (r.get("status") or "") in {"Completed", "Delivered"})
+    body = _flash_html(flash, flash_type) + f"""
+<div class='stats'>
+  <div class='stat'><div class='val'>{total}</div><div class='lbl'>Total submissions</div></div>
+  <div class='stat'><div class='val'>{ready}</div><div class='lbl'>Need review</div></div>
+  <div class='stat'><div class='val'>{generating}</div><div class='lbl'>Generating / pending review</div></div>
+  <div class='stat'><div class='val'>{completed}</div><div class='lbl'>Completed</div></div>
+</div>
+<div class='card'>
+  <div class='section-title'>Create Manual Submission</div>
+  <form method='POST' action='/admin/trigger'>
+    <div class='grid-3'>
+      <div><label>Business Name</label><input type='text' name='business_name' placeholder='Acme Corp'></div>
+      <div><label>Website URL</label><input type='text' name='website_url' placeholder='https://example.com'></div>
+      <div><label>Contact Email</label><input type='email' name='contact_email' placeholder='client@example.com'></div>
+    </div>
+    <div class='grid-3' style='margin-top:12px'>
+      <div><label>Target Market</label><textarea name='target_market' placeholder='Who is this for?'></textarea></div>
+      <div><label>Competitor URLs</label><textarea name='competitor_urls' placeholder='https://competitor-a.com&#10;https://competitor-b.com'></textarea></div>
+      <div><label>Biggest Challenge</label><textarea name='biggest_challenge' placeholder='What are they struggling with?'></textarea></div>
+    </div>
+    <div class='grid-3' style='margin-top:12px'>
+      <div><label>Monthly Ad Budget</label><input type='text' name='monthly_ad_budget' placeholder='0'></div>
+      <div><label>Email List Size</label><input type='text' name='email_list_size' placeholder='0'></div>
+      <div><label>Email Send Frequency</label><input type='text' name='email_frequency' placeholder='weekly / monthly / never'></div>
+    </div>
+    <div class='btn-row' style='margin-top:14px'><button type='submit' class='btn'>Create submission</button></div>
+  </form>
+</div>
+<div class='card'>
+  <div class='section-title'>Submissions</div>
+  <div class='table-wrap'>
+    <table>
+      <thead><tr><th>#</th><th>Business</th><th>Email</th><th>Website</th><th>Status</th><th>Score</th><th>Grade</th><th>Created</th><th>Downloads</th></tr></thead>
+      <tbody>{_render_submission_rows(rows)}</tbody>
+    </table>
+  </div>
+</div>"""
+    return _admin_shell(body)
+
+
+def _build_submission_detail_html(submission: dict, flash: str = "", flash_type: str = "ok") -> str:
+    manual = submission.get("manual_research") or _submission_manual_defaults()
+    social = manual.get("social") or {}
+    normalized = submission.get("normalized_payload") or {}
+    report_links = []
+    if submission.get("report_path"):
+        report_links.append(f"<a class='btn alt' href='/admin/submission/{submission.get('id')}/download/pdf'>Download PDF</a>")
+    if submission.get("docx_path"):
+        report_links.append(f"<a class='btn alt' href='/admin/submission/{submission.get('id')}/download/docx'>Download DOCX</a>")
+    report_links_html = "".join(report_links) or "<span class='muted small'>No report files generated yet.</span>"
+    options = ''.join(
+        f"<option value='{_e(status)}' {'selected' if status == (submission.get('status') or 'New Submission') else ''}>{_e(status)}</option>"
+        for status in SUBMISSION_STATUSES
     )
+    body = _flash_html(flash, flash_type) + f"""
+<div class='btn-row' style='margin-bottom:16px'><a class='btn alt' href='/admin'>← Back to dashboard</a>{report_links_html}</div>
+<div class='split'>
+  <div>
+    <div class='card'>
+      <div class='section-title'>Submission #{submission.get('id')}</div>
+      <div class='kv small'>
+        <div>Business</div><div>{_e(submission.get('client_name') or '—')}</div>
+        <div>Email</div><div>{_e(submission.get('email') or '—')}</div>
+        <div>Phone</div><div>{_e(submission.get('phone_number') or '—')}</div>
+        <div>Website</div><div>{_safe_site_link(submission.get('website') or '')}</div>
+        <div>Status</div><div>{_status_badge(submission.get('status') or 'New Submission')}</div>
+        <div>Created</div><div>{_e(submission.get('created_at') or '—')}</div>
+        <div>Last Updated</div><div>{_e(submission.get('updated_at') or '—')}</div>
+        <div>Last Error</div><div>{_e(submission.get('last_error') or '—')}</div>
+      </div>
+    </div>
+    <div class='card'>
+      <div class='section-title'>Intake Data</div>
+      <div class='kv small'>
+        <div>Target Market</div><div>{_e(normalized.get('target_market') or '—')}</div>
+        <div>Ad Budget</div><div>{_e(normalized.get('monthly_ad_budget') or '—')}</div>
+        <div>Email List Size</div><div>{_e(normalized.get('email_list_size') or '—')}</div>
+        <div>Email Frequency</div><div>{_e(normalized.get('email_frequency') or '—')}</div>
+        <div>Competitors</div><div>{_e(normalized.get('competitor_urls') or '—')}</div>
+        <div>Biggest Challenge</div><div>{_e(normalized.get('biggest_challenge') or '—')}</div>
+      </div>
+    </div>
+    <div class='card'>
+      <div class='section-title'>Raw Payload</div>
+      <div class='code'>{_e(json.dumps(submission.get('intake_payload') or {}, indent=2))}</div>
+    </div>
+  </div>
+  <div>
+    <div class='card'>
+      <div class='section-title'>Review + Manual Research</div>
+      <form method='POST' action='/admin/submission/{submission.get('id')}/save'>
+        <div><label>Status</label><select name='status'>{options}</select></div>
+        <div style='margin-top:12px'><label>Report Notes</label><textarea name='report_notes'>{_e(submission.get('report_notes') or '')}</textarea></div>
+        <div style='margin-top:12px'><label>Competitor Notes</label><textarea name='competitor_notes'>{_e(manual.get('competitor_notes') or '')}</textarea></div>
+        <div style='margin-top:12px'><label>General Research Notes</label><textarea name='general_notes'>{_e(manual.get('general_notes') or '')}</textarea></div>
+        <div class='section-title' style='margin-top:18px'>Manual Social Data</div>
+        <div class='grid'>
+          <div><label>LinkedIn URL</label><input type='text' name='linkedin_url' value='{_e(social.get('linkedin_url') or '')}'></div>
+          <div><label>LinkedIn Followers</label><input type='text' name='linkedin_followers' value='{_e(social.get('linkedin_followers') or '')}'></div>
+          <div><label>LinkedIn Posts/Week</label><input type='text' name='linkedin_posts_per_week' value='{_e(social.get('linkedin_posts_per_week') or '')}'></div>
+          <div><label>LinkedIn Days Since Last Post</label><input type='text' name='linkedin_days_since_last_post' value='{_e(social.get('linkedin_days_since_last_post') or '')}'></div>
+          <div><label>Instagram Handle</label><input type='text' name='instagram_handle' value='{_e(social.get('instagram_handle') or '')}'></div>
+          <div><label>Instagram Followers</label><input type='text' name='instagram_followers' value='{_e(social.get('instagram_followers') or '')}'></div>
+          <div><label>Instagram Posts/Week</label><input type='text' name='instagram_posts_per_week' value='{_e(social.get('instagram_posts_per_week') or '')}'></div>
+          <div><label>Instagram Days Since Last Post</label><input type='text' name='instagram_days_since_last_post' value='{_e(social.get('instagram_days_since_last_post') or '')}'></div>
+          <div><label>Facebook Page URL</label><input type='text' name='facebook_page_url' value='{_e(social.get('facebook_page_url') or '')}'></div>
+          <div><label>Facebook Followers</label><input type='text' name='facebook_followers' value='{_e(social.get('facebook_followers') or '')}'></div>
+          <div><label>Facebook Posts/Week</label><input type='text' name='facebook_posts_per_week' value='{_e(social.get('facebook_posts_per_week') or '')}'></div>
+          <div><label>Facebook Days Since Last Post</label><input type='text' name='facebook_days_since_last_post' value='{_e(social.get('facebook_days_since_last_post') or '')}'></div>
+          <div><label>YouTube Channel URL</label><input type='text' name='youtube_channel_url' value='{_e(social.get('youtube_channel_url') or '')}'></div>
+          <div><label>YouTube Subscribers</label><input type='text' name='youtube_followers' value='{_e(social.get('youtube_followers') or '')}'></div>
+          <div><label>YouTube Posts/Week</label><input type='text' name='youtube_posts_per_week' value='{_e(social.get('youtube_posts_per_week') or '')}'></div>
+          <div><label>YouTube Days Since Last Post</label><input type='text' name='youtube_days_since_last_post' value='{_e(social.get('youtube_days_since_last_post') or '')}'></div>
+          <div><label>TikTok Handle</label><input type='text' name='tiktok_handle' value='{_e(social.get('tiktok_handle') or '')}'></div>
+          <div><label>TikTok Followers</label><input type='text' name='tiktok_followers' value='{_e(social.get('tiktok_followers') or '')}'></div>
+          <div><label>TikTok Posts/Week</label><input type='text' name='tiktok_posts_per_week' value='{_e(social.get('tiktok_posts_per_week') or '')}'></div>
+          <div><label>TikTok Days Since Last Post</label><input type='text' name='tiktok_days_since_last_post' value='{_e(social.get('tiktok_days_since_last_post') or '')}'></div>
+          <div><label>X Handle</label><input type='text' name='twitter_handle' value='{_e(social.get('twitter_handle') or '')}'></div>
+          <div><label>X Followers</label><input type='text' name='twitter_followers' value='{_e(social.get('twitter_followers') or '')}'></div>
+          <div><label>X Posts/Week</label><input type='text' name='twitter_posts_per_week' value='{_e(social.get('twitter_posts_per_week') or '')}'></div>
+          <div><label>X Days Since Last Post</label><input type='text' name='twitter_days_since_last_post' value='{_e(social.get('twitter_days_since_last_post') or '')}'></div>
+          <div><label>Discord URL</label><input type='text' name='discord_url' value='{_e(social.get('discord_url') or '')}'></div>
+        </div>
+        <div class='btn-row' style='margin-top:14px'><button type='submit' class='btn'>Save changes</button></div>
+      </form>
+      <form method='POST' action='/admin/submission/{submission.get('id')}/generate' style='margin-top:12px'>
+        <div class='btn-row'><button type='submit' class='btn good'>Generate report</button><span class='muted small'>This stores report files for manual review. It does not email the client automatically.</span></div>
+      </form>
+    </div>
+  </div>
+</div>"""
+    return _admin_shell(body)
+
+
+def _require_admin():
+    if not session.get("admin_logged_in"):
+        return redirect("/admin/login")
+    return None
+
+
+def _coerce_submission_manual_research(existing: dict | None, form) -> dict:
+    manual = _submission_manual_defaults()
+    if existing:
+        for key, value in existing.items():
+            if isinstance(value, dict) and key in manual:
+                manual[key].update(value)
+            else:
+                manual[key] = value
+    social = manual.setdefault("social", {})
+    for key in list(social.keys()):
+        social[key] = form.get(key, "").strip()
+    manual["competitor_notes"] = form.get("competitor_notes", "").strip()
+    manual["general_notes"] = form.get("general_notes", "").strip()
+    return manual
 
 
 @app.route("/admin/login", methods=["GET", "POST"])
@@ -2959,31 +2965,109 @@ def admin_logout():
 
 @app.route("/admin")
 def admin_portal():
-    if not session.get("admin_logged_in"):
-        return redirect("/admin/login")
+    gate = _require_admin()
+    if gate:
+        return gate
     try:
-        rows = list_clients(limit=200)
+        rows = list_submissions(limit=200)
     except Exception as exc:
         log.error("Admin portal DB error: %s", exc)
         rows = []
-    flash      = request.args.get("flash", "")
+    flash = request.args.get("flash", "")
     flash_type = request.args.get("ft", "ok")
     return _build_admin_html(rows, flash, flash_type), 200
 
 
+@app.route("/admin/submission/<int:submission_id>")
+def admin_submission_detail(submission_id: int):
+    gate = _require_admin()
+    if gate:
+        return gate
+    submission = get_submission_by_id(submission_id)
+    if not submission:
+        return ("Submission not found", 404)
+    flash = request.args.get("flash", "")
+    flash_type = request.args.get("ft", "ok")
+    return _build_submission_detail_html(submission, flash, flash_type), 200
+
+
+@app.route("/admin/submission/<int:submission_id>/save", methods=["POST"])
+def admin_submission_save(submission_id: int):
+    gate = _require_admin()
+    if gate:
+        return gate
+    from urllib.parse import urlencode
+
+    submission = get_submission_by_id(submission_id)
+    if not submission:
+        return ("Submission not found", 404)
+
+    manual = _coerce_submission_manual_research(submission.get("manual_research"), request.form)
+    status = request.form.get("status", "New Submission").strip() or "New Submission"
+    if status not in SUBMISSION_STATUSES:
+        status = "New Submission"
+
+    update_submission(
+        submission_id,
+        status=status,
+        report_notes=request.form.get("report_notes", "").strip(),
+        manual_research=manual,
+        last_error="",
+    )
+    return redirect(f"/admin/submission/{submission_id}?" + urlencode({"flash": "Submission updated.", "ft": "ok"}))
+
+
+@app.route("/admin/submission/<int:submission_id>/generate", methods=["POST"])
+def admin_submission_generate(submission_id: int):
+    gate = _require_admin()
+    if gate:
+        return gate
+    from urllib.parse import urlencode
+
+    submission = get_submission_by_id(submission_id)
+    if not submission:
+        return ("Submission not found", 404)
+
+    try:
+        _launch_submission_audit(submission_id)
+        return redirect(f"/admin/submission/{submission_id}?" + urlencode({"flash": f"Report generation started for submission #{submission_id}.", "ft": "ok"}))
+    except Exception as exc:
+        log.error("Manual generation failed for submission %s: %s", submission_id, exc)
+        update_submission(submission_id, status="Research Required", last_error=str(exc)[:5000])
+        return redirect(f"/admin/submission/{submission_id}?" + urlencode({"flash": f"Could not start report generation: {str(exc)[:120]}", "ft": "err"}))
+
+
+@app.route("/admin/submission/<int:submission_id>/download/<kind>")
+def admin_submission_download(submission_id: int, kind: str):
+    gate = _require_admin()
+    if gate:
+        return gate
+    submission = get_submission_by_id(submission_id)
+    if not submission:
+        return ("Submission not found", 404)
+
+    path = submission.get("report_path") if kind == "pdf" else submission.get("docx_path") if kind == "docx" else None
+    if kind not in {"pdf", "docx"}:
+        return ("Unsupported download type", 400)
+    if not path or not os.path.isfile(path):
+        return ("File not found", 404)
+    return send_file(path, as_attachment=True)
+
+
 @app.route("/admin/trigger", methods=["POST"])
 def admin_trigger():
-    if not session.get("admin_logged_in"):
-        return redirect("/admin/login")
+    gate = _require_admin()
+    if gate:
+        return gate
 
     from urllib.parse import urlencode
 
     business_name = request.form.get("business_name", "").strip()
-    website_url   = _normalise_url(request.form.get("website_url", ""))
+    website_url = _normalise_url(request.form.get("website_url", ""))
     contact_email = request.form.get("contact_email", "").strip()
 
     if not website_url:
-        msg = "Website URL is required to run an audit."
+        msg = "Website URL is required to create a manual submission."
         return redirect("/admin?" + urlencode({"flash": msg, "ft": "err"}))
 
     if not business_name and website_url:
@@ -2995,63 +3079,39 @@ def admin_trigger():
         business_name = _u.rstrip("/").capitalize()
 
     parsed = {
-        "business_name":     business_name or "Manual Audit",
-        "website_url":       website_url,
-        "contact_email":     contact_email,
-        # Per Dave 2026-05-07: read target_market from the admin form so
-        # admin-triggered audits no longer fire "Complete Q4 in the intake
-        # form" on every run. The admin trigger now mirrors the public
-        # form's required-ICP behaviour, except optional (admins may
-        # genuinely want to run an unscored alignment audit).
-        "target_market":     request.form.get("target_market", "").strip(),
-        # Per Dave 2026-05-16: the admin trigger now exposes the same
-        # intake fields the public Wix form captures so smoke-test
-        # audits structurally match what a real client submission
-        # would produce. Each field defaults to a safe value when the
-        # admin leaves the input blank.
+        "business_name": business_name or "Manual Submission",
+        "website_url": website_url,
+        "contact_email": contact_email,
+        "target_market": request.form.get("target_market", "").strip(),
         "monthly_ad_budget": request.form.get("monthly_ad_budget", "0").strip() or "0",
-        "email_list_size":   request.form.get("email_list_size", "0").strip() or "0",
-        "email_frequency":   request.form.get("email_frequency", "").strip(),
-        "competitor_urls":   request.form.get("competitor_urls", "").strip(),
-        "biggest_challenge": "",
-        "phone":             "",
+        "email_list_size": request.form.get("email_list_size", "0").strip() or "0",
+        "email_frequency": request.form.get("email_frequency", "").strip(),
+        "competitor_urls": request.form.get("competitor_urls", "").strip(),
+        "biggest_challenge": request.form.get("biggest_challenge", "").strip(),
+        "phone": "",
         "marketing_consent": "no",
     }
 
     try:
-        config = build_config_from_parsed(parsed)
+        submission_id, config = _save_submission_from_parsed(parsed, source="admin_manual", raw_payload=parsed)
+        update_submission(submission_id, status="Ready to Generate")
+        _notify_admin_new_submission(submission_id, config.client_name, config.contact_email, config.website_url or config.linktree_url, "admin_manual")
     except Exception as exc:
-        log.error("Admin trigger config build failed: %s", exc)
-        msg = f"Config build failed: {str(exc)[:80]}"
+        log.error("Admin trigger failed: %s", exc)
+        msg = f"Could not create manual submission: {str(exc)[:100]}"
         return redirect("/admin?" + urlencode({"flash": msg, "ft": "err"}))
 
-    config.audit_source = "admin_url_only"
-
-    rl    = RateLimiter(bypass=True)
-    token = f"admin-{contact_email}-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
-    t = threading.Thread(
-        target = _audit_thread,
-        args   = (config, rl, contact_email, website_url, None, token),
-        daemon = True,
-        name   = f"admin-audit-{contact_email[:12]}",
-    )
-    t.start()
-    log.info("Admin-triggered audit launched — client=%r  email=%s  url=%s",
-             config.client_name, contact_email, website_url)
-
-    label = business_name or website_url
-    msg   = f"Audit started for {label} — report will be emailed when complete."
-    return redirect("/admin?" + urlencode({"flash": msg, "ft": "ok"}))
+    return redirect(f"/admin/submission/{submission_id}?" + urlencode({"flash": "Submission created. Review details, then generate the report when ready.", "ft": "ok"}))
 
 
 @app.route("/admin/clear-rate-limit", methods=["POST"])
 def admin_clear_rate_limit():
-    # Auth
-    if request.headers.get("X-Admin-Password", "") != os.environ.get("ADMIN_PASSWORD", ""):
-        return jsonify({"error": "unauthorized"}), 403
+    gate = _require_admin()
+    if gate:
+        return gate
 
-    body        = request.get_json(force=True, silent=True) or {}
-    email       = (body.get("email") or "").strip().lower()
+    body = request.get_json(force=True, silent=True) or {}
+    email = (body.get("email") or "").strip().lower()
     website_url = (body.get("website_url") or "").strip().lower()
 
     if not email and not website_url:
@@ -3073,9 +3133,9 @@ def admin_clear_rate_limit():
                 )
                 deleted += cur.rowcount
         return jsonify({
-            "success":     True,
-            "cleared":     deleted,
-            "email":       email or None,
+            "success": True,
+            "cleared": deleted,
+            "email": email or None,
             "website_url": website_url or None,
         })
     except Exception as exc:
@@ -3088,13 +3148,10 @@ def admin_clear_rate_limit():
 
 def _send_rejection_email(to_addr: str, client_name: str, reason: str):
     """Send a friendly rate-limit rejection notice to the client."""
-    import urllib.request, urllib.error, base64
-    sg_key    = os.environ.get("SENDGRID_API_KEY", "").strip()
-    from_addr = os.environ.get("REPORT_EMAIL_FROM", "").strip()
-    if not sg_key or not from_addr or not to_addr:
+    if not to_addr:
         return
     subject = "Your C.A.S.H. Report Request — Action Required"
-    body    = (
+    body = (
         f"Hi {client_name},\n\n"
         f"Thank you for submitting a C.A.S.H. Report request.\n\n"
         f"Unfortunately your request could not be processed right now:\n\n"
@@ -3102,24 +3159,8 @@ def _send_rejection_email(to_addr: str, client_name: str, reason: str):
         f"If you have questions, reach us at: gmg@goguerrilla.xyz\n\n"
         f"— C.A.S.H. Report by GMG · goguerrilla.xyz"
     )
-    payload = json.dumps({
-        "personalizations": [{"to": [{"email": to_addr}]}],
-        "from":    {"email": from_addr},
-        "subject": subject,
-        "content": [{"type": "text/plain", "value": body}],
-    }).encode()
-    req = urllib.request.Request(
-        "https://api.sendgrid.com/v3/mail/send",
-        data=payload,
-        headers={"Authorization": f"Bearer {sg_key}",
-                 "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            log.info("Rejection email sent to %s (status %s)", to_addr, r.status)
-    except Exception as e:
-        log.warning("Rejection email failed: %s", e)
+    if _send_smtp_message(to_addr, subject, body):
+        log.info("Rejection email sent to %s", to_addr)
 
 
 # ══════════════════════════════════════════════════════════════════

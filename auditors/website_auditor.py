@@ -109,7 +109,7 @@ _ABOUT_SLUGS = frozenset({
 # Keywords used to identify a Services / Offerings page. Per Swift Profit
 # Systems beta feedback 2026-05-06: real sites use custom service-page slugs
 # (e.g. /assess, /educate, /pca, /audit, /process, /how-it-works) that the
-# prior tight vocab missed. Substring-matched in _adapt_apify_to_pages.
+# prior tight vocab missed. Substring-matched in the normalized page data.
 _SERVICE_SLUGS = frozenset({
     "services", "service", "solutions", "solution",
     "what-we-do", "offerings", "offering", "products", "product",
@@ -123,7 +123,7 @@ _SERVICE_SLUGS = frozenset({
 def _fetch_sitemap_urls(base_url: str, max_urls: int = 30) -> List[str]:
     """
     Best-effort sitemap.xml fetch + URL extraction. Tries common sitemap paths,
-    parses <loc> entries, deduplicates, and caps at max_urls so apify_content's
+    parses <loc> entries, deduplicates, and caps at max_urls so the local crawler's
     startUrls list stays bounded.
 
     Added 2026-05-05 per Swift Profit Systems beta feedback: the prior crawl
@@ -131,7 +131,7 @@ def _fetch_sitemap_urls(base_url: str, max_urls: int = 30) -> List[str]:
     paths like /about-elliot, /educate, /pca. Sitemap is the canonical source
     of truth for what URLs the site declares.
 
-    Returns [] on any failure — apify_content falls back to its priority-group
+    Returns [] on any failure — the local crawler falls back to its priority-group
     discovery when the list is empty.
     """
     if not REQUESTS_OK or not base_url:
@@ -167,8 +167,8 @@ def _fetch_sitemap_urls(base_url: str, max_urls: int = 30) -> List[str]:
         # Sitemap-index detection. Per Dave 2026-05-07 (GMG smoke test):
         # Wix / Squarespace / Webflow root sitemaps are typically
         # <sitemapindex> documents pointing at sub-sitemaps. The previous
-        # regex grabbed those sub-sitemap *.xml URLs and fed them to Apify
-        # as content pages — Apify wasted Playwright budget trying to
+        # regex grabbed those sub-sitemap *.xml URLs and treated them as
+        # content pages — the crawler wasted effort trying to
         # render XML as HTML, and the actual content URLs (inside the
         # sub-sitemaps) were never reached. Detect the index format and
         # recurse one level so we extract real page URLs.
@@ -210,213 +210,6 @@ def _fetch_sitemap_urls(base_url: str, max_urls: int = 30) -> List[str]:
     return []
 
 
-def _adapt_apify_to_pages(apify_result: dict) -> List[Dict]:
-    """Convert apify_content.fetch() output to the per-page dict shape that
-    _analyze_page() produces, so all downstream consumers work unchanged."""
-    pages_raw = apify_result.get("pages", [])
-    all_links = apify_result.get("internal_links", [])
-    platform  = (apify_result.get("platform_hints") or ["unknown"])[0]
-    adapted: List[Dict] = []
-
-    for i, page in enumerate(pages_raw):
-        url      = page.get("url", "")
-        title    = page.get("title") or ""
-        meta_desc = page.get("meta_description") or ""
-        headings = page.get("headings", [])
-        h1s      = [h["text"] for h in headings if h["level"] == 1]
-        h2s      = [h for h in headings if h["level"] == 2]
-        struct   = page.get("structured_data", [])
-        forms    = page.get("forms", [])
-        ctas     = page.get("ctas", [])
-        images   = page.get("images", [])
-        text     = page.get("text") or ""
-
-        # page_type — first page is always homepage; others inferred from slug.
-        # Per Swift Profit Systems beta feedback (2026-05-06): the prior exact
-        # set match missed real-world slugs like /about-elliot, /about-team-name,
-        # or /our-process — the report would then false-flag "About page not
-        # found" even though the about page existed under a custom slug.
-        # Substring-match path segments against the slug vocabulary so any
-        # path part containing an about/service slug counts.
-        if i == 0:
-            page_type = "homepage"
-        else:
-            path_parts = [
-                seg.lower().rstrip("/")
-                for seg in urlparse(url).path.split("/") if seg
-            ]
-            if any(
-                slug in part for part in path_parts for slug in _ABOUT_SLUGS
-            ):
-                page_type = "about"
-            elif any(
-                slug in part for part in path_parts for slug in _SERVICE_SLUGS
-            ):
-                page_type = "service"
-            else:
-                # Schema.org fallback — when slugs miss, a Service /
-                # ProfessionalService / Offer schema entry is strong
-                # evidence the page describes an offering. Per Dave
-                # 2026-05-06: Wix sites often use marketing slugs the
-                # vocab can't anticipate but consistently emit Service
-                # schema via Wix's built-in structured data.
-                _stype_lc = " ".join(
-                    str(obj.get("@type", "")).lower() for obj in struct
-                )
-                if any(t in _stype_lc for t in
-                       ("service", "professionalservice", "offer", "product")):
-                    page_type = "service"
-                else:
-                    page_type = "other"
-
-        schema_types = [obj.get("@type", "") for obj in struct if obj.get("@type")]
-
-        # Lead-magnet detection — three-tier, platform-agnostic.
-        # Per Dave 2026-05-10: stop relying on button-text keyword matching
-        # alone. Real-world sites use diverse copy ("Get My Free Marketing
-        # Audit", "Download the Guide", "Subscribe Now", "Get the Report")
-        # and Wix / Squarespace JS-hydrate the button text in ways our
-        # keyword set can't fully predict. Detect the underlying STRUCTURE
-        # instead — a downloadable asset link, an email-capture form, or
-        # a button whose copy still happens to match. First hit wins.
-        lead_magnet_url = None
-        lead_magnet_cta = None
-
-        # Tier 1 — keyword-matched CTA (existing path; works when Apify
-        # captured the button and the text matches our vocab).
-        # Off-site social URLs are NEVER lead magnets — skip them.
-        for cta in ctas:
-            href    = (cta.get("href") or "").strip()
-            href_lc = href.lower()
-            text_lc = (cta.get("text") or "").lower()
-            if _is_offsite_social_url(href):
-                continue
-            if any(kw in href_lc for kw in _LEAD_MAGNET_HREF_KWS):
-                lead_magnet_url = href
-                lead_magnet_cta = cta.get("text", "")
-                break
-            if not lead_magnet_url and any(kw in text_lc for kw in _LEAD_MAGNET_TEXT_KWS):
-                lead_magnet_url = href
-                lead_magnet_cta = cta.get("text", "")
-
-        # Tier 2 — downloadable asset link. A href to a free PDF / eBook /
-        # slide deck IS a lead magnet, full stop. Works on every platform
-        # because the link is always a plain <a href="*.pdf"> regardless
-        # of the surrounding widget framework.
-        if not lead_magnet_url:
-            for asset in (page.get("downloadable_assets") or []):
-                if asset.get("url"):
-                    lead_magnet_url = asset["url"]
-                    lead_magnet_cta = (
-                        asset.get("anchor")
-                        or f"Download asset: {asset['url'].rsplit('/', 1)[-1]}"
-                    )
-                    break
-
-        # Tier 3 — form with email input. An email-capture field inside
-        # any <form> means the page captures email addresses regardless
-        # of what the submit button says. The detection in apify_content.
-        # _input_signals_email accepts type="email", name/placeholder/
-        # aria-label containing "email", and Wix-style data-hook patterns
-        # — so this fires across Wix, Squarespace, WordPress, plain HTML,
-        # and custom React.
-        if not lead_magnet_url:
-            for form in forms:
-                if form.get("has_email_input"):
-                    lead_magnet_url = form.get("action_url") or "form"
-                    lead_magnet_cta = (
-                        form.get("button_text")
-                        or "Email signup form"
-                    )
-                    break
-
-        # Tier 4 — standalone email input (no <form> wrapper). Wix and
-        # Squarespace JS-hydrate signup widgets as <div>-based pseudo-
-        # forms that don't expose a semantic <form>. The <input> still
-        # carries email-signal attributes and is detectable on its own.
-        # Per Dave 2026-05-10: this is the layer that closes the GMG case
-        # where the homepage email signup never registered as a lead
-        # magnet because the keyword-CTA tier missed the button and the
-        # form-tier missed the wrapper.
-        if not lead_magnet_url and page.get("has_standalone_email_input"):
-            lead_magnet_url = "standalone_email_input"
-            lead_magnet_cta = "Email signup widget"
-
-        int_links        = sum(1 for lk in all_links if lk.get("from_url") == url)
-        has_phone        = bool(re.search(r'\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}', text))
-        has_email        = bool(re.search(r'[\w.+-]+@[\w-]+\.[\w.-]+', text))
-        images_missing_alt = sum(1 for img in images if img.get("alt") is None)
-
-        validation_states = {
-            "title":    "found" if title    else "missing",
-            "meta":     "found" if meta_desc else "missing",
-            "h1":       "found" if h1s      else "missing",
-            "schema":   "found" if schema_types else "missing",
-            "og":       "unable",
-            "twitter":  "unable",
-            "viewport": "unable",
-        }
-
-        adapted.append({
-            "url":                     url,
-            "page_type":               page_type,
-            "status_code":             200,
-            "load_time":               None,
-            "platform":                platform,
-            "crawl_quality":           "ok",
-            "validation_states":       validation_states,
-            "title":                   title,
-            "title_length":            len(title),
-            "meta_description":        meta_desc,
-            "meta_description_length": len(meta_desc),
-            "h1_count":                len(h1s),
-            "h1_text":                 h1s,
-            "h2_count":                len(h2s),
-            # H2 text preserved (Apify-path counterpart of the static-
-            # path "h2_text" field). h2s here is a list of dicts with
-            # "level" + "text" keys — flatten to text strings to keep
-            # the shape consistent with the static path.
-            "h2_text":                 [h.get("text", "") for h in h2s if h.get("text")],
-            "canonical_url":           None,
-            "is_indexable":            True,
-            "has_og_tags":             False,
-            "has_og_image":            False,
-            "has_twitter_card":        False,
-            "schema_types":            schema_types,
-            "has_schema_markup":       bool(schema_types),
-            "has_viewport_meta":       False,
-            "image_count":             len(images),
-            "images_missing_alt":      images_missing_alt,
-            "internal_links":          int_links,
-            "external_links":          0,
-            # CTA count includes the detected lead magnet (a lead magnet IS a
-            # CTA) so a homepage with one large lead-magnet button + a nav
-            # contact link reads as 2 CTAs, not 1. Per Swift Profit Systems
-            # beta feedback 2026-05-06.
-            "cta_count":               len(ctas) + (1 if lead_magnet_url else 0),
-            "word_count":              len(text.split()),
-            # Raw page text preserved for AEO LLM-eval (capped at 6000 chars
-            # per page to keep audit_data dict reasonable). Unused by other
-            # consumers — they read structured fields like title/h1_text.
-            "text":                    (text or "")[:6000],
-            "has_phone":               has_phone,
-            "has_email_visible":       has_email,
-            "lead_magnet_url":         lead_magnet_url,
-            "lead_magnet_cta":         lead_magnet_cta,
-            "has_form":                bool(forms),
-            "form_count":              len(forms),
-            "has_iframe":              False,
-            "iframe_sources":          [],
-            # Apify-rich fields preserved for Push 4 sanity check —
-            # downstream consumers use these to override keyword false negatives.
-            "apify_forms":             forms,
-            "apify_ctas":              ctas,
-            "apify_structured_data":   struct,
-        })
-
-    return adapted
-
-
 class WebsiteAuditor:
     def __init__(self, url: str, max_pages: int = 10):
         self.base_url    = url.rstrip("/")
@@ -454,78 +247,59 @@ class WebsiteAuditor:
             results["https_enabled"] = final_url.startswith("https")
 
         # ── Step 1: Crawl target pages ───────────────────────
-        # Per Dave 2026-05-10 (Apify cost reduction): when USE_APIFY_CONTENT=1,
-        # try a free static fetch FIRST. If the static result is rich enough
-        # (no JS-platform fingerprint detected + homepage has title + meta +
-        # H1 + schema + ≥300 words of body text), skip Apify entirely. Only
-        # escalate to Apify when the static probe is genuinely sparse — this
-        # is the "JS shell" case (Wix / Squarespace / Webflow / client-side
-        # React) where static HTML is mostly empty until JS hydration runs.
-        # Saves 40-60% of Apify cost on WordPress / static / SSR-React sites.
-        # Override with APIFY_FORCE=1 env var for debugging.
-        if os.environ.get("USE_APIFY_CONTENT", "").strip() == "1":
-            apify_force = os.environ.get("APIFY_FORCE", "").strip() == "1"
+        # Manual workflow path: use the local/static crawler only.
+        # We keep the static-richness probe because it helps us distinguish
+        # between content-rich HTML and JS-shell sites, but we no longer
+        # escalate to any third-party content crawler.
+        static_pages_data = None
+        static_sufficient = False
+
+        try:
+            static_pages_data = self._crawl_target_pages(
+                results, cached_html=html, cached_status=status
+            )
+            static_sufficient = self._is_static_sufficient(
+                static_pages_data, homepage_html=html or ""
+            )
+        except Exception as exc:
+            log.warning("static-first probe failed: %s", exc)
             static_pages_data = None
             static_sufficient = False
 
-            if not apify_force:
+        if static_sufficient:
+            pages_data    = static_pages_data
+            self.platform = (
+                results.get("platform")
+                or (static_pages_data[0].get("platform") if static_pages_data else "unknown")
+            )
+            log.info(
+                "[STATIC_FIRST] base_url=%s pages=%d data_source=static_or_playwright",
+                self.base_url, len(pages_data),
+            )
+        else:
+            pages_data = static_pages_data or []
+            if not pages_data:
                 try:
-                    static_pages_data = self._crawl_target_pages(
+                    pages_data = self._crawl_target_pages(
                         results, cached_html=html, cached_status=status
                     )
-                    static_sufficient = self._is_static_sufficient(
-                        static_pages_data, homepage_html=html or ""
-                    )
                 except Exception as exc:
-                    log.warning(
-                        "static-first probe failed: %s — escalating to Apify", exc
-                    )
-                    static_pages_data = None
-                    static_sufficient = False
-
-            if static_sufficient and not apify_force:
-                # Static fetch was rich enough — skip Apify entirely.
-                pages_data    = static_pages_data
-                self.platform = (results.get("platform")
-                                 or (static_pages_data[0].get("platform") if static_pages_data else "unknown"))
-                log.info(
-                    "[STATIC_FIRST] base_url=%s pages=%d  Apify skipped "
-                    "(saves ~$0.10-0.20)",
-                    self.base_url, len(pages_data),
-                )
-            else:
-                # Static probe sparse OR APIFY_FORCE=1 — escalate to Apify.
-                from auditors import apify_content
-                # Parse sitemap.xml to feed all declared URLs into the Apify start
-                # set. Without this, the actor only crawls the homepage + the
-                # _PRIORITY_GROUPS hard-coded path patterns, which miss sites with
-                # custom slugs like /about-elliot, /educate, /pca (Swift Profit
-                # Systems beta feedback 2026-05-05).
-                sitemap_urls = _fetch_sitemap_urls(self.base_url)
-                if sitemap_urls:
-                    log.info("Sitemap fetch: %d URLs found for %s", len(sitemap_urls), self.base_url)
-                apify_result  = apify_content.fetch(self.base_url, sitemap_urls=sitemap_urls)
-                self.platform = (apify_result.get("platform_hints") or ["unknown"])[0]
-                pages_data    = _adapt_apify_to_pages(apify_result)
-                # Push 4 sanity check — preserve blog_posts (with published dates)
-                # so _merge_website_data can verify blog freshness against keyword scan.
-                results["apify_blog_posts"] = apify_result.get("blog_posts", [])
-                log.info(
-                    "[APIFY_CONTENT_ON] base_url=%s pages=%d blog_posts=%d "
-                    "platform_hints=%s data_source=apify_content_crawler",
-                    self.base_url, len(pages_data),
-                    len(apify_result.get("blog_posts", [])),
-                    apify_result.get("platform_hints", []),
-                )
-        else:
-            try:
-                pages_data = self._crawl_target_pages(results, cached_html=html,
-                                                       cached_status=status)
-            except Exception as e:
-                results["status"] = "error"
-                results["issues"].append(f"Crawl error: {str(e)}")
-                self._attach_data_quality(results, redirects_resolved)
-                return results
+                    results["status"] = "error"
+                    results["issues"].append(f"Crawl error: {str(exc)}")
+                    self._attach_data_quality(results, redirects_resolved)
+                    return results
+            self.platform = (
+                results.get("platform")
+                or (pages_data[0].get("platform") if pages_data else "unknown")
+            )
+            # Compatibility key retained for downstream heuristics that still
+            # expect this slot even though manual mode no longer fills it from
+            # a third-party crawler.
+            results["apify_blog_posts"] = []
+            log.info(
+                "[LOCAL_CONTENT_FALLBACK] base_url=%s pages=%d data_source=static_or_playwright",
+                self.base_url, len(pages_data),
+            )
 
         results["pages"]         = pages_data
         results["pages_crawled"] = len(pages_data)
@@ -561,7 +335,7 @@ class WebsiteAuditor:
         return results
 
     # ─────────────────────────────────────────────────────────────
-    #  Static-fetch-first probe (Dave 2026-05-10 — Apify cost cut)
+    #  Static-fetch-first probe
     # ─────────────────────────────────────────────────────────────
 
     def _is_static_sufficient(
@@ -570,12 +344,12 @@ class WebsiteAuditor:
         homepage_html: str = "",
     ) -> bool:
         """
-        Decide whether a static fetch is rich enough to skip Apify.
+        Decide whether a static fetch is rich enough to trust on its own.
 
         The bar is intentionally strict — false positives (saying "static is
         sufficient" when it isn't) ship sparse reports, which is worse than
-        spending an extra $0.10 on an Apify call. False negatives (always
-        falling back to Apify) just means no cost saving, status quo.
+        falling back to the deeper local crawl is acceptable; false negatives
+        just mean we do more local work, not less accuracy.
 
         Returns True only when ALL of:
           - pages_data is non-empty and the homepage page exists
@@ -586,7 +360,7 @@ class WebsiteAuditor:
             block + ≥300 words of body text
 
         Logs the verdict so we can confirm in Railway which audits skipped
-        Apify and which escalated.
+        the static probe and which needed deeper local crawling.
         """
         if not pages_data:
             return False
@@ -594,15 +368,23 @@ class WebsiteAuditor:
         if not hp:
             return False
 
-        # Platform fingerprint check — JS-heavy platforms always escalate.
+        # Platform fingerprint check — JS-heavy platforms often render thin
+        # static HTML, so treat them conservatively in the local-only flow.
         if homepage_html:
-            from auditors.apify_content import _detect_platform_hints
-            hints = set(_detect_platform_hints(homepage_html))
-            js_heavy = hints & {"wix", "squarespace", "webflow", "shopify"}
+            lowered = homepage_html.lower()
+            platform_markers = {
+                "wix": ["wix.com", "wixsite", "static.parastorage.com"],
+                "squarespace": ["squarespace", "static1.squarespace.com"],
+                "webflow": ["webflow", "cdn.prod.website-files.com"],
+                "shopify": ["shopify", "cdn.shopify.com"],
+            }
+            js_heavy = {
+                name for name, needles in platform_markers.items()
+                if any(needle in lowered for needle in needles)
+            }
             if js_heavy:
                 log.info(
-                    "[STATIC_FIRST] %s platform detected — escalating to Apify "
-                    "(static HTML would be a JS shell)",
+                    "[STATIC_FIRST] %s platform detected — using conservative static fallback",
                     sorted(js_heavy),
                 )
                 return False
@@ -899,9 +681,9 @@ class WebsiteAuditor:
             # of the 1021-word page body that BeautifulSoup actually
             # extracts. ICP keywords like 'individuals', 'families',
             # 'businesses', 'finances' never matched — even though all
-            # four are in plain HTML on HA's homepage. The Apify path
+            # four are in plain HTML on HA's homepage. The local-rich path
             # already includes 'text' (capped at 6000 chars per page,
-            # see _adapt_apify_to_pages); mirror that here so both
+            # mirrors the normalized-page path; keep both
             # paths feed _merge_website_data the same shape.
             "text":                    (page_text or "")[:6000],
             "has_phone":               has_phone,

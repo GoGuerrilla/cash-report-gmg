@@ -149,6 +149,42 @@
     }
 
     .form-row.two-col { grid-template-columns: 1fr 1fr; }
+    .form-row.three-col { grid-template-columns: repeat(3, 1fr); }
+
+    .optional-block {
+      margin-top: 6px;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.03);
+      padding: 14px 16px 18px;
+    }
+
+    .optional-block summary {
+      cursor: pointer;
+      list-style: none;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--label);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .optional-block summary::-webkit-details-marker { display: none; }
+    .optional-block summary::after {
+      content: "+";
+      color: var(--blue);
+      font-size: 18px;
+      line-height: 1;
+    }
+
+    .optional-block[open] summary::after { content: "−"; }
+
+    .optional-block-body {
+      margin-top: 16px;
+      display: grid;
+      gap: 16px;
+    }
 
     .field {
       display: flex;
@@ -382,7 +418,7 @@
 
       .logo { max-width: 140px; }
 
-      .form-row.two-col { grid-template-columns: 1fr; }
+      .form-row.two-col, .form-row.three-col { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -392,7 +428,7 @@
   <div class="header">
     <img src="https://static.wixstatic.com/media/2e023f_fae798d816f54bf19ea94880c2c71b23~mv2.png" alt="GMG C.A.S.H. Report" class="logo" />
     <h1 class="headline">Access Your C.A.S.H. Report</h1>
-    <p class="subheadline">Complete the intake below to receive your personalized marketing intelligence report.</p>
+    <p class="subheadline">Complete the intake below to request your personalized marketing intelligence report. GMG will review it manually before delivery.</p>
   </div>
 
   <!-- Card -->
@@ -487,6 +523,92 @@
         </div>
       </div>
 
+      <!-- Optional Social Intake -->
+      <div class="section-label">Optional Social Channels &amp; Metrics</div>
+
+      <details class="optional-block">
+        <summary>Add your social URLs and any numbers you already know</summary>
+        <div class="optional-block-body">
+          <span class="hint">This section is optional. If you know your follower counts, posting frequency, or how recently you posted, include them here so GMG can review them manually without relying on third-party scraping.</span>
+
+          <div class="form-row two-col">
+            <div class="field">
+              <label for="linkedin_url">LinkedIn URL</label>
+              <input type="url" id="linkedin_url" name="linkedin_url" placeholder="https://www.linkedin.com/company/your-company/" />
+            </div>
+            <div class="field">
+              <label for="instagram_handle">Instagram Handle</label>
+              <input type="text" id="instagram_handle" name="instagram_handle" placeholder="yourhandle" />
+            </div>
+          </div>
+
+          <div class="form-row two-col">
+            <div class="field">
+              <label for="facebook_page_url">Facebook Page URL</label>
+              <input type="url" id="facebook_page_url" name="facebook_page_url" placeholder="https://www.facebook.com/yourpage" />
+            </div>
+            <div class="field">
+              <label for="youtube_channel_url">YouTube Channel URL</label>
+              <input type="url" id="youtube_channel_url" name="youtube_channel_url" placeholder="https://www.youtube.com/@yourchannel" />
+            </div>
+          </div>
+
+          <div class="form-row two-col">
+            <div class="field">
+              <label for="tiktok_handle">TikTok Handle</label>
+              <input type="text" id="tiktok_handle" name="tiktok_handle" placeholder="yourhandle" />
+            </div>
+            <div class="field">
+              <label for="twitter_handle">X Handle</label>
+              <input type="text" id="twitter_handle" name="twitter_handle" placeholder="yourhandle" />
+            </div>
+          </div>
+
+          <div class="form-row three-col">
+            <div class="field"><label for="linkedin_followers">LinkedIn Followers</label><input type="number" id="linkedin_followers" name="linkedin_followers" min="0" placeholder="1168" /></div>
+            <div class="field"><label for="linkedin_posts_per_week">LinkedIn Posts / Week</label><input type="number" id="linkedin_posts_per_week" name="linkedin_posts_per_week" min="0" step="0.1" placeholder="2.3" /></div>
+            <div class="field"><label for="linkedin_days_since_last_post">LinkedIn Days Since Last Post</label><input type="number" id="linkedin_days_since_last_post" name="linkedin_days_since_last_post" min="0" placeholder="7" /></div>
+          </div>
+
+          <div class="form-row three-col">
+            <div class="field"><label for="instagram_followers">Instagram Followers</label><input type="number" id="instagram_followers" name="instagram_followers" min="0" placeholder="2400" /></div>
+            <div class="field"><label for="instagram_posts_per_week">Instagram Posts / Week</label><input type="number" id="instagram_posts_per_week" name="instagram_posts_per_week" min="0" step="0.1" placeholder="3" /></div>
+            <div class="field"><label for="instagram_days_since_last_post">Instagram Days Since Last Post</label><input type="number" id="instagram_days_since_last_post" name="instagram_days_since_last_post" min="0" placeholder="5" /></div>
+          </div>
+
+          <div class="form-row three-col">
+            <div class="field"><label for="facebook_followers">Facebook Followers</label><input type="number" id="facebook_followers" name="facebook_followers" min="0" placeholder="850" /></div>
+            <div class="field"><label for="facebook_posts_per_week">Facebook Posts / Week</label><input type="number" id="facebook_posts_per_week" name="facebook_posts_per_week" min="0" step="0.1" placeholder="1" /></div>
+            <div class="field"><label for="facebook_days_since_last_post">Facebook Days Since Last Post</label><input type="number" id="facebook_days_since_last_post" name="facebook_days_since_last_post" min="0" placeholder="10" /></div>
+          </div>
+
+          <div class="form-row three-col">
+            <div class="field"><label for="youtube_followers">YouTube Subscribers</label><input type="number" id="youtube_followers" name="youtube_followers" min="0" placeholder="81" /></div>
+            <div class="field"><label for="youtube_posts_per_week">YouTube Posts / Week</label><input type="number" id="youtube_posts_per_week" name="youtube_posts_per_week" min="0" step="0.1" placeholder="0.5" /></div>
+            <div class="field"><label for="youtube_days_since_last_post">YouTube Days Since Last Post</label><input type="number" id="youtube_days_since_last_post" name="youtube_days_since_last_post" min="0" placeholder="60" /></div>
+          </div>
+
+          <div class="form-row three-col">
+            <div class="field"><label for="tiktok_followers">TikTok Followers</label><input type="number" id="tiktok_followers" name="tiktok_followers" min="0" placeholder="1200" /></div>
+            <div class="field"><label for="tiktok_posts_per_week">TikTok Posts / Week</label><input type="number" id="tiktok_posts_per_week" name="tiktok_posts_per_week" min="0" step="0.1" placeholder="4" /></div>
+            <div class="field"><label for="tiktok_days_since_last_post">TikTok Days Since Last Post</label><input type="number" id="tiktok_days_since_last_post" name="tiktok_days_since_last_post" min="0" placeholder="3" /></div>
+          </div>
+
+          <div class="form-row three-col">
+            <div class="field"><label for="twitter_followers">X Followers</label><input type="number" id="twitter_followers" name="twitter_followers" min="0" placeholder="950" /></div>
+            <div class="field"><label for="twitter_posts_per_week">X Posts / Week</label><input type="number" id="twitter_posts_per_week" name="twitter_posts_per_week" min="0" step="0.1" placeholder="5" /></div>
+            <div class="field"><label for="twitter_days_since_last_post">X Days Since Last Post</label><input type="number" id="twitter_days_since_last_post" name="twitter_days_since_last_post" min="0" placeholder="2" /></div>
+          </div>
+
+          <div class="form-row">
+            <div class="field">
+              <label for="general_notes">Anything else GMG should know about your marketing or social activity?</label>
+              <textarea id="general_notes" name="general_notes" placeholder="Optional context for the manual review team."></textarea>
+            </div>
+          </div>
+        </div>
+      </details>
+
       <!-- Competitive Context -->
       <div class="section-label">Competitive Context</div>
 
@@ -549,7 +671,7 @@
           <div class="consent-row">
             <input type="checkbox" id="marketing_consent" name="marketing_consent" />
             <label class="consent-label" for="marketing_consent">
-              I agree to receive my C.A.S.H. Report and occasional marketing insights from GMG. I can unsubscribe at any time. <span class="req">*</span>
+              I agree to receive follow-up about my C.A.S.H. Report request and occasional marketing insights from GMG. I can unsubscribe at any time. <span class="req">*</span>
             </label>
           </div>
         </div>
@@ -558,7 +680,7 @@
       <!-- Submit -->
       <div class="submit-wrap">
         <button type="submit" class="btn-submit" id="submitBtn">
-          Generate My C.A.S.H. Report
+          Request My C.A.S.H. Report
         </button>
         <div class="status" id="statusMsg"></div>
       </div>
@@ -633,6 +755,31 @@
         contact_email:     field("contact_email"),
         phone:             field("phone"),
         marketing_consent: document.getElementById("marketing_consent").checked,
+        linkedin_url:      field("linkedin_url"),
+        instagram_handle:  field("instagram_handle"),
+        facebook_page_url: field("facebook_page_url"),
+        youtube_channel_url: field("youtube_channel_url"),
+        tiktok_handle:     field("tiktok_handle"),
+        twitter_handle:    field("twitter_handle"),
+        linkedin_followers: field("linkedin_followers"),
+        linkedin_posts_per_week: field("linkedin_posts_per_week"),
+        linkedin_days_since_last_post: field("linkedin_days_since_last_post"),
+        instagram_followers: field("instagram_followers"),
+        instagram_posts_per_week: field("instagram_posts_per_week"),
+        instagram_days_since_last_post: field("instagram_days_since_last_post"),
+        facebook_followers: field("facebook_followers"),
+        facebook_posts_per_week: field("facebook_posts_per_week"),
+        facebook_days_since_last_post: field("facebook_days_since_last_post"),
+        youtube_followers: field("youtube_followers"),
+        youtube_posts_per_week: field("youtube_posts_per_week"),
+        youtube_days_since_last_post: field("youtube_days_since_last_post"),
+        tiktok_followers: field("tiktok_followers"),
+        tiktok_posts_per_week: field("tiktok_posts_per_week"),
+        tiktok_days_since_last_post: field("tiktok_days_since_last_post"),
+        twitter_followers: field("twitter_followers"),
+        twitter_posts_per_week: field("twitter_posts_per_week"),
+        twitter_days_since_last_post: field("twitter_days_since_last_post"),
+        general_notes:     field("general_notes"),
       };
 
       try {
@@ -643,15 +790,15 @@
         });
 
         if (res.status === 202 || res.status === 200) {
-          btn.textContent = "Report Submitted ✓";
+          btn.textContent = "Request Submitted ✓";
           showStatus("success",
-            "Your C.A.S.H. Report is being generated. You'll receive it by email within a few minutes.");
+            "Thanks — your request has been received. GMG will review it manually and email your report after the quality check is complete.");
           form.querySelectorAll("input, textarea, select, button").forEach(el => el.disabled = true);
         } else if (res.status === 429) {
           showStatus("error",
-            "A report for this email or website has already been requested recently. Please check your inbox or contact GMG directly.");
+            "A report for this email or website has already been requested recently. Please contact GMG directly if you need another review right away.");
           btn.disabled = false;
-          btn.textContent = "Generate My C.A.S.H. Report";
+          btn.textContent = "Request My C.A.S.H. Report";
         } else {
           throw new Error(`Server responded with ${res.status}`);
         }
@@ -659,7 +806,7 @@
         showStatus("error",
           "Something went wrong submitting your form. Please try again or contact gmg@goguerrilla.xyz.");
         btn.disabled = false;
-        btn.textContent = "Generate My C.A.S.H. Report";
+        btn.textContent = "Request My C.A.S.H. Report";
       }
     });
   </script>

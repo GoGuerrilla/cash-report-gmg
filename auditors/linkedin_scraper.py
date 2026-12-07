@@ -20,14 +20,11 @@ Returns a dict compatible with preloaded_channel_data["linkedin"]:
   }
 """
 import logging
-import os
 import re
-import json
 import random
 import time
 import urllib.request
 import urllib.error
-import urllib.parse
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional
 
@@ -54,11 +51,6 @@ _LI_COMPANY_RE   = re.compile(r'(https?://(?:www\.)?linkedin\.com/company/[^/?#]
 _TIMEOUT         = 15
 
 _log = logging.getLogger(__name__)
-
-_APIFY_ACTOR_URL = (
-    "https://api.apify.com/v2/acts/harvestapi~linkedin-company-posts"
-    "/run-sync-get-dataset-items"
-)
 
 
 def _normalize_linkedin_url(url: str) -> str:
@@ -96,82 +88,6 @@ def _is_valid_linkedin_company_url(url: str) -> bool:
     if len(slug) < 3:
         return False
     return True
-
-
-def _apify_enrich(linkedin_url: str, result: Dict[str, Any]) -> None:
-    """
-    Fetches post data via Apify harvestapi/linkedin-company-posts (sync run, max 10 posts).
-    Computes post cadence and engagement from returned metadata.
-    Follower count is not available from this actor and remains None.
-    Mutates `result` in-place.
-    """
-    api_key = os.environ.get("APIFY_API_KEY", "")
-    if not api_key:
-        raise RuntimeError("apify_enrich: APIFY_API_KEY not set")
-
-    payload = json.dumps({
-        "url":   _normalize_linkedin_url(linkedin_url),
-        "count": 10,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{_APIFY_ACTOR_URL}?token={api_key}",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        posts = json.loads(resp.read().decode("utf-8"))
-
-    if not isinstance(posts, list) or not posts:
-        raise RuntimeError(
-            f"apify_enrich: empty or malformed response for {linkedin_url}"
-        )
-
-    dates: List[datetime] = []
-    headlines: List[str]  = []
-    total_likes = total_comments = total_reactions = 0
-
-    for post in posts:
-        pub = post.get("pubDate") or post.get("publishedAt") or post.get("date")
-        if pub:
-            try:
-                dt = datetime.fromisoformat(
-                    str(pub).replace("Z", "+00:00")
-                ).replace(tzinfo=timezone.utc)
-                dates.append(dt)
-            except ValueError:
-                pass
-
-        total_likes     += int(post.get("likes",     0) or 0)
-        total_comments  += int(post.get("comments",  0) or 0)
-        total_reactions += int(post.get("reactions", 0) or 0)
-
-        text = post.get("text") or post.get("content") or post.get("title") or ""
-        if len(text) >= 10:
-            headlines.append(text[:120])
-
-    dates.sort(reverse=True)
-    now = datetime.now(timezone.utc)
-
-    if dates:
-        days_since = (now - dates[0]).days
-        result.update({
-            "days_since_last_post": days_since,
-            "posts_per_week":       _posts_per_week(dates),
-            "is_active":            days_since <= 30,
-            "post_dates":           [d.strftime("%Y-%m-%d") for d in dates],
-        })
-
-    if headlines:
-        result["recent_headlines"] = headlines[:5]
-
-    n = len(posts)
-    if n:
-        result["avg_likes"]     = round(total_likes     / n, 1)
-        result["avg_comments"]  = round(total_comments  / n, 1)
-        result["avg_reactions"] = round(total_reactions / n, 1)
-
-    result["data_source"] = "apify_linkedin_posts"
 
 
 def _fetch(url: str) -> Optional[str]:
@@ -307,14 +223,6 @@ def scrape(linkedin_url: str) -> Dict[str, Any]:
     if headlines:
         result["recent_headlines"] = headlines
 
-    if result["data_source"] == "linkedin_reachable":
-        try:
-            _apify_enrich(base, result)
-        except Exception as exc:
-            _log.warning(
-                "apify_enrich failed for %s — falling back: %s", base, exc
-            )
-            result["data_source"] = "linkedin_reachable_fallback"
 
     _log.info(
         "linkedin_scrape_result url=%s data_source=%s followers=%s",
