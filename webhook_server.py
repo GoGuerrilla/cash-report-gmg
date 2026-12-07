@@ -198,6 +198,7 @@ def _send_smtp_message(to_addr: str, subject: str, body: str) -> bool:
     password = os.environ.get("REPORT_EMAIL_PASSWORD", "").strip()
     smtp_host = os.environ.get("REPORT_EMAIL_SMTP", "smtp.gmail.com").strip()
     smtp_port = int(os.environ.get("REPORT_EMAIL_PORT", 587))
+    smtp_timeout = float(os.environ.get("REPORT_EMAIL_TIMEOUT_SECONDS", "5"))
     if not (to_addr and from_addr and password):
         log.info("SMTP helper skipped — missing to/from/password")
         return False
@@ -209,11 +210,11 @@ def _send_smtp_message(to_addr: str, subject: str, body: str) -> bool:
     ctx = ssl.create_default_context()
     try:
         if smtp_port == 465:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, context=ctx) as server:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=smtp_timeout, context=ctx) as server:
                 server.login(from_addr, password)
                 server.sendmail(from_addr, [to_addr], msg.as_string())
         else:
-            with smtplib.SMTP(smtp_host, smtp_port) as server:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=smtp_timeout) as server:
                 server.ehlo()
                 server.starttls(context=ctx)
                 server.ehlo()
@@ -243,11 +244,19 @@ def _notify_admin_new_submission(submission_id: int, client_name: str, contact_e
         f"Source       : {source}\n\n"
         f"Log in to /admin to review and continue the report manually."
     )
-    _send_smtp_message(
-        admin_addr,
-        f"New C.A.S.H. Report Submission — {client_name or contact_email or 'New Lead'}",
-        body,
-    )
+
+    def _send_async():
+        _send_smtp_message(
+            admin_addr,
+            f"New C.A.S.H. Report Submission — {client_name or contact_email or 'New Lead'}",
+            body,
+        )
+
+    threading.Thread(
+        target=_send_async,
+        daemon=True,
+        name=f"admin-notify-{submission_id}",
+    ).start()
 
 
 def _submission_manual_defaults() -> dict:
