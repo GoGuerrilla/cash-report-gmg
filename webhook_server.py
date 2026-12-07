@@ -1819,9 +1819,19 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
     # ══ Data confidence check (post-Phase-3, pre-AI) ══════════════
     audit_data["confidence"] = _data_confidence_check(config, audit_data, channel_data)
     if audit_data["confidence"].get("hold_report"):
+        hold_reason = audit_data["confidence"].get("hold_reason", "Report held for manual review.")
+        if submission_id is not None:
+            try:
+                update_submission(
+                    submission_id,
+                    status="Research Required",
+                    last_error=hold_reason[:5000],
+                )
+            except Exception as exc:
+                log.warning("Submission hold update failed for #%s: %s", submission_id, exc)
         send_hold_warning_email(
             config, contact_email,
-            audit_data["confidence"]["hold_reason"],
+            hold_reason,
         )
         return
 
@@ -1877,6 +1887,15 @@ def _run_client_audit(config: ClientConfig, rl: RateLimiter,
             f"Disable holds via STAGE4_HOLD_ENABLED=0 if the directive "
             f"is over-firing on legitimate audits."
         )
+        if submission_id is not None:
+            try:
+                update_submission(
+                    submission_id,
+                    status="Pending Review",
+                    last_error=_hold_note[:5000],
+                )
+            except Exception as exc:
+                log.warning("Submission hold update failed for #%s: %s", submission_id, exc)
         try:
             send_hold_warning_email(config, contact_email, _hold_note)
         except Exception as exc:
